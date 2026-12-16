@@ -886,11 +886,13 @@ class Model:
                           {"advisory_id", "package", "ranges", "severity", "likelihood",
                            "published_day", "exploited_day"})
         advisory_ids = set()
+        advisory_parsed = {}
         for advisory in advisories:
             spot = f"{where}.advisories"
             advisory["advisory_id"] = want_id(advisory, "advisory_id", spot)
             advisory["package"] = want_name(advisory, "package", spot)
-            want_ranges(advisory, spot)
+            _normalized, parsed = want_ranges(advisory, spot)
+            advisory_parsed[advisory["advisory_id"]] = parsed
             if not is_int(advisory["severity"]) or not 0 <= advisory["severity"] <= 100:
                 _bad(spot, "severity must be an integer 0..100")
             if not is_int(advisory["likelihood"]) or not 0 <= advisory["likelihood"] <= 1000:
@@ -924,8 +926,9 @@ class Model:
             for key in ("opened_day", "fix_by"):
                 if not is_int(record[key]) or record[key] < 0:
                     _bad(spot, f"{key} must be an integer 0 or more")
-            if not isinstance(record["exploited"], bool) or not isinstance(record["overdue"], bool):
-                _bad(spot, "exploited and overdue must be booleans")
+            for derived in ("exploited", "overdue"):
+                if derived in record and not isinstance(record[derived], bool):
+                    _bad(spot, f"{derived} must be a boolean")
             key = (record["deployment_id"], record["advisory_id"])
             if key in exposure_keys:
                 _bad(spot, "exposure repeated")
@@ -942,8 +945,9 @@ class Model:
             for key in ("opened_day", "fix_by", "closed_day"):
                 if not is_int(record[key]) or record[key] < 0:
                     _bad(spot, f"{key} must be an integer 0 or more")
-            if not isinstance(record["exploited"], bool) or not isinstance(record["overdue"], bool):
-                _bad(spot, "exploited and overdue must be booleans")
+            for derived in ("exploited", "overdue"):
+                if derived in record and not isinstance(record[derived], bool):
+                    _bad(spot, f"{derived} must be a boolean")
         plans = rows("plans", {"day", "slots", "upgrades"}, {"day", "slots", "upgrades"})
         plan_days = set()
         for plan in plans:
@@ -1028,3 +1032,59 @@ class Model:
                 _bad(spot, "new_token must be a non-empty string")
             if not is_int(event["day"]) or event["day"] < 0:
                 _bad(spot, "day must be an integer 0 or more")
+
+        # Self-consistency: the document must be one this service could have produced.
+        # max_day is the highest day any recorded operation happened on; open exposures
+        # mirror exactly what their deployments run; fix-by days follow from severity.
+        recorded_days = [release["day"] for release in releases]
+        for advisory in advisories:
+            recorded_days.append(advisory["published_day"])
+            if advisory["exploited_day"] is not None:
+                recorded_days.append(advisory["exploited_day"])
+        recorded_days += [event["day"] for event in doc["scan_events"]]
+        recorded_days += [event["day"] for event in doc["change_events"]]
+        recorded_days += [event["day"] for event in doc["token_events"]]
+        recorded_days += [plan["day"] for plan in plans]
+        if recorded_days:
+            if max(recorded_days) != doc["max_day"]:
+                _bad(where, "max_day disagrees with the recorded operations")
+        elif doc["max_day"] != 0:
+            _bad(where, "max_day disagrees with the recorded operations")
+        deployment_by_id = {deployment["deployment_id"]: deployment for deployment in deployments}
+        advisory_by_id = {advisory["advisory_id"]: advisory for advisory in advisories}
+        for record in list(exposures) + list(history):
+            spot = f"{where}.exposures"
+            advisory = advisory_by_id.get(record["advisory_id"])
+            deployment = deployment_by_id.get(record["deployment_id"])
+            if advisory is None or deployment is None:
+                _bad(spot, "exposure names an unknown deployment or advisory")
+            if record["package"] != advisory["package"]:
+                _bad(spot, "exposure package differs from its advisory's package")
+            if record["fix_by"] != record["opened_day"] + fix_days(advisory["severity"]):
+                _bad(spot, "fix_by disagrees with the advisory's severity")
+            if not inside(version_tuple(record["version"]),
+                          advisory_parsed[record["advisory_id"]]):
+                _bad(spot, "exposure version lies outside its advisory's ranges")
+            if record["opened_day"] > doc["max_day"]:
+                _bad(spot, "an exposure opened after the highest accepted day")
+        for record in exposures:
+            running = deployment_by_id[record["deployment_id"]]["running"] or {}
+            if running.get(record["package"]) != record["version"]:
+                _bad(f"{where}.exposures",
+                     "exposure version differs from what the deployment runs")
+        for record in history:
+            if record["closed_day"] < record["opened_day"]:
+                _bad(f"{where}.exposure_history", "closed_day precedes opened_day")
+        token_map = {entry["token"]: entry["caller"] for entry in tokens}
+        expected_callers = {"feed": 1, "scanner": 1, "ops": 1}
+        for team in teams:
+            expected_callers[f"team:{team['team_id']}"] = 1
+            if token_map.get(team["token"]) != f"team:{team['team_id']}":
+                _bad(f"{where}.teams", "team token disagrees with the tokens map")
+        counted = {}
+        for caller in token_map.values():
+            counted[caller] = counted.get(caller, 0) + 1
+        if counted != expected_callers:
+            _bad(f"{where}.tokens", "every caller must hold exactly one current token")
+        if not set(token_map) <= set(all_tokens):
+            _bad(f"{where}.all_tokens", "a current token is missing from all_tokens")
