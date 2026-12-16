@@ -35,7 +35,6 @@ DASHBOARD_HTML = """<!doctype html>
                                     background: #fff; padding: 0.5rem 0.7rem; margin-bottom: 0.4rem;
                                     display: grid; grid-template-columns: 1fr 1fr 1fr 1fr; gap: 0.5rem; }
   [data-testid$="-package"] { font-weight: 600; }
-  [data-testid$="-state"] { text-transform: capitalize; }
 </style>
 </head>
 <body>
