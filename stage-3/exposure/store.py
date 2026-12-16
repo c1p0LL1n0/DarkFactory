@@ -37,7 +37,8 @@ CREATE TABLE IF NOT EXISTS all_tokens (
 );
 CREATE TABLE IF NOT EXISTS releases (
     ecosystem TEXT NOT NULL, package TEXT NOT NULL, version TEXT NOT NULL,
-    day INTEGER NOT NULL, PRIMARY KEY (ecosystem, package, version)
+    day INTEGER NOT NULL, requires TEXT NOT NULL DEFAULT '[]',
+    PRIMARY KEY (ecosystem, package, version)
 );
 CREATE TABLE IF NOT EXISTS advisories (
     advisory_id TEXT PRIMARY KEY, doc TEXT NOT NULL
@@ -93,6 +94,10 @@ class Store:
         self.conn.execute("PRAGMA journal_mode=WAL")
         self.conn.execute("PRAGMA synchronous=NORMAL")
         self.conn.executescript(SCHEMA)
+        columns = {row[1] for row in self.conn.execute("PRAGMA table_info(releases)")}
+        if "requires" not in columns:      # a stage-2 database keeps its releases
+            self.conn.execute(
+                "ALTER TABLE releases ADD COLUMN requires TEXT NOT NULL DEFAULT '[]'")
         self.conn.commit()
 
     def close(self) -> None:
@@ -137,8 +142,9 @@ class Store:
                               (operation[1],))
         elif kind == "release_put":
             self.conn.execute(
-                "INSERT OR REPLACE INTO releases (ecosystem, package, version, day)"
-                " VALUES (?, ?, ?, ?)", operation[1:5])
+                "INSERT OR REPLACE INTO releases (ecosystem, package, version, day, requires)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (*operation[1:5], json.dumps(operation[5] if len(operation) > 5 else [])))
         elif kind == "adv_put":
             self.conn.execute("INSERT OR REPLACE INTO advisories (advisory_id, doc)"
                               " VALUES (?, ?)", (operation[1], json.dumps(operation[2])))
@@ -193,7 +199,7 @@ class Store:
             "SELECT deployment_id, team_id, criticality, windows, running, last_scan_day"
             " FROM deployments").fetchall()
         releases = self.conn.execute(
-            "SELECT ecosystem, package, version, day FROM releases").fetchall()
+            "SELECT ecosystem, package, version, day, requires FROM releases").fetchall()
         if row is None and not teams and not deployments and not releases:
             return False
         model.clear()
@@ -216,10 +222,11 @@ class Store:
             model.deployments[deployment_id] = record
             for key in record["running"] or {}:
                 model.running_by_pkg.setdefault(key, set()).add(deployment_id)
-        for ecosystem, package, version, day in releases:
+        for ecosystem, package, version, day, requires in releases:
             key = package_key(ecosystem, package)
             at = order(ecosystem, version)
-            model.releases.setdefault(key, {})[at] = {"text": version, "day": day}
+            model.releases.setdefault(key, {})[at] = {
+                "text": version, "day": day, "requires": json.loads(requires)}
             model.rel_sorted.setdefault(key, []).append(at)
         for key in model.rel_sorted:
             model.rel_sorted[key].sort()

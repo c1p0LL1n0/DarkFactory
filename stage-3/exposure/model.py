@@ -21,6 +21,7 @@ from .versions import ECOSYSTEMS, NotAVersion, is_version, order
 
 FORMAT1 = "exposure-stage1-v1"
 FORMAT2 = "exposure-stage2-v1"
+FORMAT3 = "exposure-stage3-v1"
 
 FEED, SCANNER, OPS = "feed", "scanner", "ops"
 TEAM_PREFIX = "team:"
@@ -229,15 +230,54 @@ class Model:
                 "version": want_version(item, "version", where, ecosystem)}
 
     @staticmethod
-    def validate_release(body) -> dict:
+    def _validate_range(item, where: str, ecosystem: str) -> dict:
+        require_object(item, {"introduced", "fixed"}, {"introduced", "fixed"}, where)
+        introduced, fixed = item["introduced"], item["fixed"]
+        if introduced is not None and not is_version(ecosystem, introduced):
+            _bad(where, f"introduced must be a version of {ecosystem} or null")
+        if fixed is not None and not is_version(ecosystem, fixed):
+            _bad(where, f"fixed must be a version of {ecosystem} or null")
+        if introduced is not None and fixed is not None \
+                and order(ecosystem, introduced) >= order(ecosystem, fixed):
+            _bad(where, "introduced must be older than fixed")
+        return {"introduced": introduced, "fixed": fixed}
+
+    @staticmethod
+    def validate_requires(value, where: str, ecosystem: str, package: str) -> list:
+        """A release's `requires`: up to 10 requirements on other packages of its ecosystem."""
+        if not isinstance(value, list) or len(value) > 10:
+            _bad(where, "requires must be a list of at most 10 requirements")
+        seen, normalized = set(), []
+        for index, item in enumerate(value):
+            spot = f"{where}.requires[{index}]"
+            require_object(item, {"package", "range"}, {"package", "range"}, spot)
+            dep = want_name(item, "package", spot)
+            if dep == package:
+                _bad(spot, "a requirement names the release's own package")
+            if dep in seen:
+                _bad(spot, "a package is required more than once")
+            seen.add(dep)
+            normalized.append({"package": dep,
+                               "range": Model._validate_range(item["range"],
+                                                              f"{spot}.range", ecosystem)})
+        return normalized
+
+    @staticmethod
+    def validate_release(body, with_requires: bool = True) -> dict:
         where = "body"
-        require_object(body, {"ecosystem", "package", "version", "day"},
-                       {"package", "version", "day"}, where)
+        allowed = {"ecosystem", "package", "version", "day"}
+        if with_requires:
+            allowed.add("requires")
+        require_object(body, allowed, {"package", "version", "day"}, where)
         ecosystem = want_ecosystem(body, where)
-        return {"ecosystem": ecosystem,
-                "package": want_name(body, "package", where),
+        package = want_name(body, "package", where)
+        data = {"ecosystem": ecosystem, "package": package,
                 "version": want_version(body, "version", where, ecosystem),
                 "day": want_int(body, "day", where, low=0)}
+        if with_requires:
+            data["requires"] = Model.validate_requires(
+                body.get("requires", []), where, ecosystem, package)
+        return data
 
     @staticmethod
     def validate_advisory(body) -> dict:
@@ -323,7 +363,7 @@ class Model:
 
     @staticmethod
     def validate_yank(body) -> dict:
-        return Model.validate_release(body)
+        return Model.validate_release(body, with_requires=False)
 
     @staticmethod
     def validate_freeze(body) -> dict:
@@ -410,11 +450,46 @@ class Model:
                 "published_day": advisory["published_day"],
                 "exploited_day": advisory["exploited_day"]}
 
-    def exposure_row(self, record: dict) -> dict:
+    def requirements_of(self, key: str, version: str) -> list:
+        """What the release of `key` that `version` is the same version as requires."""
+        ecosystem = split_key(key)[0]
+        release = self.releases.get(key, {}).get(order(ecosystem, version))
+        return release["requires"] if release is not None else []
+
+    def via_map(self, running: dict) -> dict:
+        """For each running package key, the top-level packages that reach it, as names."""
+        edges, required = {}, set()
+        for key, version in running.items():
+            ecosystem = split_key(key)[0]
+            targets = []
+            for item in self.requirements_of(key, version):
+                dep = package_key(ecosystem, item["package"])
+                if dep in running:
+                    targets.append(dep)
+            edges[key] = targets
+            required.update(targets)
+        via: dict = {key: set() for key in running}
+        for top in sorted(set(running) - required):
+            seen, stack = set(), [top]
+            while stack:
+                key = stack.pop()
+                if key not in seen:
+                    seen.add(key)
+                    via[key].add(split_key(top)[1])
+                    stack.extend(edges[key])
+        return {key: sorted(names) for key, names in via.items()}
+
+    def exposure_row(self, record: dict, running=None, via=None) -> dict:
         advisory = self.advisories[record["advisory_id"]]
+        if via is None:
+            key = package_key(record["ecosystem"], record["package"])
+            if running is None:
+                running = self.deployments[record["deployment_id"]]["running"] or {}
+            via = self.via_map(running).get(key, [])
         return {"deployment_id": record["deployment_id"], "advisory_id": record["advisory_id"],
                 "ecosystem": record["ecosystem"], "package": record["package"],
-                "version": record["version"], "opened_day": record["opened_day"],
+                "version": record["version"], "via": via,
+                "opened_day": record["opened_day"],
                 "fix_by": record["fix_by"],
                 "exploited": advisory["exploited_day"] is not None,
                 "overdue": self.max_day > record["fix_by"]}
@@ -463,13 +538,18 @@ class Model:
         if at in self.releases.get(key, {}):
             raise ApiError(409, "already_released",
                            f"{key} {data['version']} is already released")
-        self.releases.setdefault(key, {})[at] = {"text": data["version"], "day": data["day"]}
+        self.releases.setdefault(key, {})[at] = {"text": data["version"],
+                                                "day": data["day"],
+                                                "requires": [dict(item) for item in
+                                                             data["requires"]]}
         self.rel_sorted.setdefault(key, []).append(at)
         self.rel_sorted[key].sort()
-        self._journal("release_put", ecosystem, package, data["version"], data["day"])
+        self._journal("release_put", ecosystem, package, data["version"], data["day"],
+                      data["requires"])
         self._accept(data["day"])
         return 201, {"release": {"ecosystem": ecosystem, "package": package,
-                                 "version": data["version"], "day": data["day"]}}
+                                 "version": data["version"], "day": data["day"],
+                                 "requires": data["requires"]}}
 
     def op_advisory(self, data: dict):
         self._stale(data["day"])
@@ -733,8 +813,18 @@ class Model:
             rows.append(key)
         rows.sort()
         page = rows[:limit]
-        return {"exposures": [self.exposure_row(self.exposures[key]) for key in page],
-                "has_more": len(rows) > limit}
+        via_cache: dict = {}
+        listed = []
+        for key in page:
+            record = self.exposures[key]
+            deployment_id_of = key[0]
+            if deployment_id_of not in via_cache:
+                via_cache[deployment_id_of] = self.via_map(
+                    self.deployments[deployment_id_of]["running"] or {})
+            via = via_cache[deployment_id_of].get(
+                package_key(record["ecosystem"], record["package"]), [])
+            listed.append(self.exposure_row(record, via=via))
+        return {"exposures": listed, "has_more": len(rows) > limit}
 
     def get_summary(self) -> dict:
         day = self.max_day
@@ -786,7 +876,7 @@ class Model:
     def to_document(self) -> dict:
         """The export document: everything an import needs to behave as this service would."""
         return {
-            "format": FORMAT2,
+            "format": FORMAT3,
             "max_day": self.max_day,
             "teams": [{"team_id": team_id, "token": token}
                       for team_id, token in sorted(self.teams.items())],
@@ -802,14 +892,14 @@ class Model:
                        for token, caller in sorted(self.token_caller.items())],
             "all_tokens": sorted(self.all_tokens),
             "releases": [{"ecosystem": split_key(key)[0], "package": split_key(key)[1],
-                          "version": entry["text"], "day": entry["day"]}
+                          "version": entry["text"], "day": entry["day"],
+                          "requires": [dict(item) for item in entry.get("requires", [])]}
                          for key in sorted(self.releases)
                          for at in sorted(self.releases[key])
                          for entry in (self.releases[key][at],)],
             "advisories": [self.advisory_row(self.advisories[key])
                            for key in sorted(self.advisories)],
-            "exposures": [self.exposure_row(self.exposures[key])
-                          for key in sorted(self.exposures)],
+            "exposures": [dict(self.exposures[key]) for key in sorted(self.exposures)],
             "exposure_history": [dict(record) for record in self.exposure_history],
             "plans": [self.plans[key] for key in sorted(self.plans)],
             "idempotency": [self.idempotency[key]
@@ -847,12 +937,13 @@ class Model:
             ecosystem, package = release["ecosystem"], release["package"]
             key = package_key(ecosystem, package)
             at = order(ecosystem, release["version"])
-            self.releases.setdefault(key, {})[at] = {"text": release["version"],
-                                                     "day": release["day"]}
+            self.releases.setdefault(key, {})[at] = {
+                "text": release["version"], "day": release["day"],
+                "requires": [dict(item) for item in release.get("requires", [])]}
             self.rel_sorted.setdefault(key, []).append(at)
             self.rel_sorted[key].sort()
             self._journal("release_put", ecosystem, package, release["version"],
-                          release["day"])
+                          release["day"], release.get("requires", []))
         for advisory in doc["advisories"]:
             ecosystem = advisory["ecosystem"]
             record = {"advisory_id": advisory["advisory_id"], "ecosystem": ecosystem,
@@ -916,7 +1007,9 @@ class Model:
         where = "document"
         if not isinstance(doc, dict) or not isinstance(doc.get("format"), str):
             _bad(where, "not a document this service produced")
-        if doc["format"] == FORMAT2:
+        if doc["format"] == FORMAT3:
+            Model._validate_stage2_document(doc, stage3=True)
+        elif doc["format"] == FORMAT2:
             Model._validate_stage2_document(doc)
         elif doc["format"] == FORMAT1:
             Model._validate_stage1_document(doc)
@@ -1122,7 +1215,7 @@ class Model:
     # ---- stage-2 document -------------------------------------------------------------------
 
     @staticmethod
-    def _validate_stage2_document(doc) -> None:
+    def _validate_stage2_document(doc, stage3: bool = False) -> None:
         where = "document"
         names = {"format", "max_day", "teams", "deployments", "tokens", "all_tokens",
                  "releases", "advisories", "exposures", "exposure_history", "plans",
@@ -1130,9 +1223,10 @@ class Model:
                  "token_events"}
         team_ids, deployment_ids, tokens = Model._check_base(doc, where, names)
         Model._check_tokens_consistency(doc, where, team_ids, tokens)
-        releases = Model._rows(doc, "releases",
-                               {"ecosystem", "package", "version", "day"},
-                               {"ecosystem", "package", "version", "day"}, where)
+        release_fields = {"ecosystem", "package", "version", "day"}
+        if stage3:
+            release_fields.add("requires")
+        releases = Model._rows(doc, "releases", release_fields, release_fields, where)
         release_orders: dict = {}
         for release in releases:
             spot = f"{where}.releases"
@@ -1141,6 +1235,9 @@ class Model:
             release["version"] = want_version(release, "version", spot, ecosystem)
             if not is_int(release["day"]) or release["day"] < 0:
                 _bad(spot, "day must be an integer 0 or more")
+            if stage3:
+                release["requires"] = Model.validate_requires(
+                    release["requires"], spot, ecosystem, release["package"])
             key = package_key(ecosystem, release["package"])
             at = order(ecosystem, release["version"])
             if key in release_orders and at in release_orders[key]:
