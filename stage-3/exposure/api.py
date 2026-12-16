@@ -118,6 +118,7 @@ class Handler(BaseHTTPRequestHandler):
         # Reads.
         if name == "deployment_get":
             self._require(caller, ("ops", "team"))
+            query = parse_qs(split.query, keep_blank_values=True)
             with self.server.lock:
                 dep = self.server.model.deployments.get(params["deployment_id"])
                 if dep is None:
@@ -127,7 +128,9 @@ class Handler(BaseHTTPRequestHandler):
                         dep["team_id"] != caller[len(TEAM_PREFIX):]:
                     raise ApiError(404, "not_found",
                                    f"unknown deployment {params['deployment_id']}")
-                row = self.server.model.deployment_row(dep)
+                as_of = self._as_of(self.server.model, query.get("as_of", [None])[0])
+                row = self.server.model.deployment_at(params["deployment_id"], as_of) \
+                    if as_of is not None else self.server.model.deployment_row(dep)
             return 200, {"deployment": row}
 
         if name == "exposures":
@@ -137,8 +140,10 @@ class Handler(BaseHTTPRequestHandler):
 
         if name == "summary":
             self._require(caller, ("ops",))
+            query = parse_qs(split.query, keep_blank_values=True)
             with self.server.lock:
-                summary = self.server.model.get_summary()
+                as_of = self._as_of(self.server.model, query.get("as_of", [None])[0])
+                summary = self.server.model.get_summary(as_of)
             return 200, summary
 
         if name == "advisory_get":
@@ -377,8 +382,23 @@ class Handler(BaseHTTPRequestHandler):
                     raise ApiError(422, "validation_failed",
                                    "ecosystem must be plain, wren, heron or crane")
                 ecosystem = ecosystem_raw
+            as_of = self._as_of(model, query.get("as_of", [None])[0])
             return model.list_exposures(caller, deployment_id=deployment_id or None,
-                                        ecosystem=ecosystem, limit=limit, after=after)
+                                        ecosystem=ecosystem, limit=limit, after=after,
+                                        as_of=as_of)
+
+    @staticmethod
+    def _as_of(model: Model, raw):
+        """The as_of query parameter: a day the service can read the past at, or None."""
+        if raw is None:
+            return None
+        if not INTEGER_RE.fullmatch(raw):
+            raise ApiError(422, "validation_failed", "as_of must be a day")
+        value = int(raw)
+        if value > model.max_day or value < model.as_of_floor:
+            raise ApiError(422, "validation_failed",
+                           f"as_of must be a day from {model.as_of_floor} to {model.max_day}")
+        return value
 
     # ---- sending -----------------------------------------------------------------------------------
 

@@ -76,11 +76,17 @@ CREATE TABLE IF NOT EXISTS change_events (
 CREATE TABLE IF NOT EXISTS token_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, doc TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS baselines (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, day INTEGER NOT NULL, doc TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS exposure_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, day INTEGER NOT NULL, doc TEXT NOT NULL
+);
 """
 
 _TABLES = ("meta", "teams", "deployments", "tokens", "all_tokens", "releases", "advisories",
            "exposures", "exposure_history", "plans", "idempotency", "yanks", "freezes",
-           "scan_events", "change_events", "token_events")
+           "scan_events", "change_events", "token_events", "baselines", "exposure_events")
 
 
 class Store:
@@ -186,6 +192,12 @@ class Store:
         elif kind == "token_event":
             self.conn.execute("INSERT INTO token_events (doc) VALUES (?)",
                               (json.dumps(operation[1]),))
+        elif kind == "baseline_put":
+            self.conn.execute("INSERT INTO baselines (day, doc) VALUES (?, ?)",
+                              (operation[1], json.dumps(operation[2])))
+        elif kind == "exp_event":
+            self.conn.execute("INSERT INTO exposure_events (day, doc) VALUES (?, ?)",
+                              (operation[1]["day"], json.dumps(operation[1])))
         else:  # pragma: no cover - the model only journals known operations
             raise ValueError(f"unknown journal operation: {kind!r}")
 
@@ -269,4 +281,30 @@ class Store:
             model.change_events.append(json.loads(doc))
         for (doc,) in self.conn.execute("SELECT doc FROM token_events ORDER BY id"):
             model.token_events.append(json.loads(doc))
+        floor = self.conn.execute("SELECT value FROM meta WHERE key = 'as_of_floor'").fetchone()
+        model.as_of_floor = int(floor[0]) if floor else model.max_day
+        for day, doc in self.conn.execute("SELECT day, doc FROM baselines ORDER BY id"):
+            baseline = json.loads(doc)
+            model.baselines.append({
+                "day": day,
+                "deployments": baseline["deployments"],
+                "exposures": {(record["deployment_id"], record["advisory_id"]): record
+                              for record in baseline["exposures"]},
+                "seq": baseline["seq"]})
+        for (doc,) in self.conn.execute("SELECT doc FROM exposure_events ORDER BY id"):
+            model.exposure_events.append(json.loads(doc))
+        if not model.baselines:   # a database from before reads of the past: start now
+            model.baselines.append({
+                "day": model.max_day,
+                "deployments": {deployment_id: {
+                    "criticality": record["criticality"],
+                    "windows": list(record["windows"]),
+                    "running": dict(record["running"])
+                    if record["running"] is not None else None,
+                    "last_scan_day": record["last_scan_day"]}
+                    for deployment_id, record in model.deployments.items()},
+                "exposures": {key: dict(record) for key, record in model.exposures.items()},
+                "seq": {"scan": len(model.scan_events),
+                        "change": len(model.change_events), "exp": 0}})
+            model.as_of_floor = model.max_day
         return True

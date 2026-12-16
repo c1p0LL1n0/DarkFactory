@@ -207,9 +207,39 @@ class Model:
         self.scan_events: list = []
         self.change_events: list = []
         self.token_events: list = []
+        # Reads of the past: a baseline snapshot plus an append-only audit trail after it.
+        self.baselines: list = []             # [{"day", "deployments", "exposures", "seq"}]
+        self.exposure_events: list = []       # open / update / close, in order
+        self.as_of_floor = 0                 # the oldest day as_of may read
 
     def _journal(self, *operation) -> None:
         self.journal.append(operation)
+
+    def _baseline(self, day: int) -> None:
+        """Snapshot the state as it stands at the end of `day`, for reads of the past."""
+        doc = {"day": day,
+               "deployments": {deployment_id: {
+                   "criticality": record["criticality"],
+                   "windows": list(record["windows"]),
+                   "running": dict(record["running"]) if record["running"] is not None else None,
+                   "last_scan_day": record["last_scan_day"]}
+                   for deployment_id, record in self.deployments.items()},
+               "exposures": [dict(record, deployment_id=key[0], advisory_id=key[1])
+                             for key, record in self.exposures.items()],
+               "seq": {"scan": len(self.scan_events),
+                       "change": len(self.change_events),
+                       "exp": len(self.exposure_events)}}
+        self.baselines.append({"day": day,
+                               "deployments": doc["deployments"],
+                               "exposures": {(record["deployment_id"],
+                                              record["advisory_id"]): record
+                                             for record in doc["exposures"]},
+                               "seq": doc["seq"]})
+        self._journal("baseline_put", day, doc)
+
+    def _exposure_event(self, event: dict) -> None:
+        self.exposure_events.append(event)
+        self._journal("exp_event", event)
 
     def complete_request(self, caller: str, key: str, path: str, body: str, status: int,
                          response) -> None:
@@ -519,6 +549,11 @@ class Model:
                   "fix_by": day + fix_days(advisory["severity"])}
         self.exposures[(deployment_id, advisory["advisory_id"])] = record
         self._journal("exp_put", deployment_id, advisory["advisory_id"], record)
+        self._exposure_event({"day": day, "kind": "open", "deployment_id": deployment_id,
+                              "advisory_id": advisory["advisory_id"],
+                              "ecosystem": ecosystem, "package": package,
+                              "version": version, "opened_day": day,
+                              "fix_by": record["fix_by"]})
 
     def _close_exposure(self, key, day: int) -> None:
         record = self.exposures.pop(key)
@@ -527,6 +562,8 @@ class Model:
         self.exposure_history.append(closed)
         self._journal("exp_del", key[0], key[1])
         self._journal("exp_hist_put", closed)
+        self._exposure_event({"day": day, "kind": "close", "deployment_id": key[0],
+                              "advisory_id": key[1]})
 
     # ---- mutating operations ---------------------------------------------------------------
 
@@ -621,6 +658,10 @@ class Model:
                     record = self.exposures[exposure_key]
                     record["version"] = new_version
                     self._journal("exp_put", deployment_id, advisory_id, record)
+                    self._exposure_event({"day": day, "kind": "update",
+                                          "deployment_id": deployment_id,
+                                          "advisory_id": advisory_id,
+                                          "version": new_version})
         dep["running"] = new_running
         dep["last_scan_day"] = day
         for key in old_running:
@@ -736,17 +777,107 @@ class Model:
             closers.append((candidate, released[candidate]["text"]))
         return closers
 
+    @staticmethod
+    def _range_holds(ecosystem: str, version, wanted: dict) -> bool:
+        if version is None:
+            return False
+        at = order(ecosystem, version)
+        introduced, fixed = wanted["introduced"], wanted["fixed"]
+        return (introduced is None or at >= order(ecosystem, introduced)) \
+            and (fixed is None or at < order(ecosystem, fixed))
+
+    def _broken(self, deployment_id: str, running: dict, moved: set):
+        """The first requirement of or on a moved package that does not hold once the
+        upgrades are carried out, as (holder, version, required key, range, its version)."""
+        for key, version in running.items():
+            ecosystem = split_key(key)[0]
+            for requirement in self.requirements_of(key, version):
+                dep = package_key(ecosystem, requirement["package"])
+                if (key in moved or dep in moved) and \
+                        not self._range_holds(ecosystem, running.get(dep), requirement["range"]):
+                    return key, version, dep, requirement["range"], running.get(dep)
+        return None
+
+    def _newer_targets(self, deployment_id: str, key: str, done: set) -> list:
+        """Released, not-yanked versions of `key` newer than what the deployment runs."""
+        if (deployment_id, key) in done:
+            return []
+        running = (self.deployments[deployment_id]["running"] or {}).get(key)
+        if running is None:
+            return []
+        ecosystem = split_key(key)[0]
+        at = order(ecosystem, running)
+        yanked = self.yanked.get(key, set())
+        return [(candidate, self.releases[key][candidate]["text"])
+                for candidate in self.rel_sorted.get(key, ())
+                if candidate > at and candidate not in yanked]
+
+    def _closing_fast(self, deployment_id: str, targets: list, ecosystem: str, package: str,
+                      slots: int, base_running: dict, base_moved: set, base_groups: set,
+                      base_plain: int, newer, budget: int):
+        """Rule 4 (stage-3 Plans): a smallest set of upgrades of one deployment that rule 3
+        lets join the plan together and that moves `package` to one of `targets`, or None.
+
+        Mirrors the search the world runs: a broken requirement is mended by moving the
+        required package into its range or the requiring package to any newer release,
+        each package at most once, and slots only grow as a set does.
+        """
+        seen, nodes = set(), [0]
+
+        def search(chosen: dict):
+            marker = frozenset(chosen.items())
+            if marker in seen:
+                return None
+            seen.add(marker)
+            nodes[0] += 1
+            if nodes[0] > budget:
+                return None
+            local_groups, local_plain = set(base_groups), base_plain
+            for key, text in chosen.items():
+                eco = split_key(key)[0]
+                if eco == "plain":
+                    local_plain += 1
+                else:
+                    local_groups.add((eco, split_key(key)[1], order(eco, text)))
+            if len(local_groups) + local_plain > slots:
+                return None
+            running, moved = dict(base_running), set(base_moved)
+            for key, text in chosen.items():
+                running[key] = text
+                moved.add(key)
+            problem = self._broken(deployment_id, running, moved)
+            if problem is None:
+                return [{"deployment_id": deployment_id, "ecosystem": split_key(key)[0],
+                         "package": split_key(key)[1], "version": text}
+                        for key, text in chosen.items()]
+            holder, _, dep, wanted, _ = problem
+            options = [(dep, text) for _at, text in newer(dep) if dep not in chosen
+                       and self._range_holds(split_key(dep)[0], text, wanted)]
+            options += [(holder, text) for _at, text in newer(holder)
+                        if holder not in chosen]
+            for key, text in options:
+                found = search({**chosen, key: text})
+                if found:
+                    return found
+            return None
+
+        for text in targets:
+            found = search({package_key(ecosystem, package): text})
+            if found:
+                return found
+        return None
+
     def op_plan(self, data: dict):
         self._stale(data["day"])
         day, slots = data["day"], data["slots"]
         if day in self.plans:
             raise ApiError(409, "already_planned", f"a plan for day {day} already exists")
-        # The stage-2 starting policy: the §14 walk over open exposures on deployments
-        # whose windows include the day and that are not frozen on it, ranked by weight,
-        # each upgrade to the oldest released not-yanked version that closes the exposure
-        # and leaves the plan within slots; one upgrade per deployment and package.
-        candidates = []
-        closer_cache = {}
+        # The stage-3 starting policy: the §14 walk over open exposures on deployments whose
+        # windows include the day and that are not frozen on it, ranked by weight; an upgrade
+        # is added only when rule 3 allows it; when a walk adds nothing, the first exposure
+        # a rule-3-allowed set of upgrades would close gets that smallest set, and the walk
+        # starts again.
+        candidates, closer_cache = [], {}
         for key, record in self.exposures.items():
             deployment_id, advisory_id = key
             dep = self.deployments[deployment_id]
@@ -754,40 +885,115 @@ class Model:
                 continue
             advisory = self.advisories[advisory_id]
             cache_key = (advisory_id, record["version"])
-            if cache_key in closer_cache:
-                closers = closer_cache[cache_key]
-            else:
-                closers = self._closers(advisory, record["version"])
-                closer_cache[cache_key] = closers
-            if not closers:
+            if cache_key not in closer_cache:
+                closer_cache[cache_key] = self._closers(advisory, record["version"])
+            if not closer_cache[cache_key]:
                 continue
             value = weight(dep["criticality"], advisory["severity"], advisory["exploited_day"],
                            day, record["fix_by"])
             candidates.append((-value, deployment_id, advisory_id))
         candidates.sort()
-        upgrades, done, groups = [], set(), set()
-        taken = 0
-        for _neg, deployment_id, advisory_id in candidates:
-            if taken >= slots:
-                break
-            record = self.exposures[(deployment_id, advisory_id)]
-            ecosystem, package = record["ecosystem"], record["package"]
-            pair = (deployment_id, ecosystem, package)
-            if pair in done:
-                continue
-            advisory = self.advisories[advisory_id]
-            for at, text in closer_cache[(advisory_id, record["version"])]:
-                group = (ecosystem, package, at)
-                cost = 0 if ecosystem != "plain" and group in groups else 1
-                if taken + cost > slots:
+
+        upgrades, done = [], set()
+        groups, plain_count = set(), 0
+        running = {deployment_id: dict(record["running"] or {})
+                   for deployment_id, record in self.deployments.items()}
+        moved = {deployment_id: set() for deployment_id in self.deployments}
+        newer_cache = {}
+
+        def taken() -> int:
+            return len(groups) + plain_count
+
+        def add(upgrade: dict) -> None:
+            nonlocal plain_count
+            deployment_id = upgrade["deployment_id"]
+            key = package_key(upgrade["ecosystem"], upgrade["package"])
+            running[deployment_id][key] = upgrade["version"]
+            moved[deployment_id].add(key)
+            if upgrade["ecosystem"] != "plain":
+                groups.add((upgrade["ecosystem"], upgrade["package"],
+                            order(upgrade["ecosystem"], upgrade["version"])))
+            else:
+                plain_count += 1
+            upgrades.append(upgrade)
+            done.add((deployment_id, key))
+
+        def fits(upgrade: dict) -> bool:
+            cost = 1
+            if upgrade["ecosystem"] != "plain" and (
+                    upgrade["ecosystem"], upgrade["package"],
+                    order(upgrade["ecosystem"], upgrade["version"])) in groups:
+                cost = 0
+            return taken() + cost <= slots
+
+        def deploy_ok(deployment_id: str, extra=None) -> bool:
+            state = dict(running[deployment_id])
+            moved_here = set(moved[deployment_id])
+            for upgrade in extra or ():
+                key = package_key(upgrade["ecosystem"], upgrade["package"])
+                state[key] = upgrade["version"]
+                moved_here.add(key)
+            return self._broken(deployment_id, state, moved_here) is None
+
+        def newer(deployment_id: str, key: str) -> list:
+            marker = (deployment_id, key)
+            if marker not in newer_cache:
+                newer_cache[marker] = self._newer_targets(deployment_id, key, set())
+            if marker in done:
+                return []
+            return newer_cache[marker]
+
+        def walk() -> bool:
+            added = False
+            for _neg, deployment_id, advisory_id in candidates:
+                if taken() >= slots:
+                    break
+                record = self.exposures.get((deployment_id, advisory_id))
+                if record is None:
                     continue
-                upgrades.append({"deployment_id": deployment_id, "ecosystem": ecosystem,
-                                 "package": package, "version": text})
-                if ecosystem != "plain":
-                    groups.add(group)
-                taken += cost
-                done.add(pair)
-                break
+                key = package_key(record["ecosystem"], record["package"])
+                if (deployment_id, key) in done:
+                    continue
+                for _at, text in closer_cache[(advisory_id, record["version"])]:
+                    upgrade = {"deployment_id": deployment_id,
+                               "ecosystem": record["ecosystem"],
+                               "package": record["package"], "version": text}
+                    if not fits(upgrade) or not deploy_ok(deployment_id, [upgrade]):
+                        continue
+                    add(upgrade)
+                    added = True
+                    break
+            return added
+
+        def repair() -> bool:
+            for _neg, deployment_id, advisory_id in candidates:
+                record = self.exposures.get((deployment_id, advisory_id))
+                if record is None:
+                    continue
+                key = package_key(record["ecosystem"], record["package"])
+                if (deployment_id, key) in done:
+                    continue
+                targets = [text for _at, text
+                           in closer_cache[(advisory_id, record["version"])]]
+                found = self._closing_fast(
+                    deployment_id, targets, record["ecosystem"], record["package"], slots,
+                    running[deployment_id], moved[deployment_id], groups, plain_count,
+                    lambda k, d=deployment_id: newer(d, k), 5000)
+                if found:
+                    for upgrade in found:
+                        add(upgrade)
+                    return True
+            return False
+
+        passes = 0
+        while passes < 4:
+            if walk():
+                passes += 1
+                continue
+            if repair():
+                passes += 1
+                continue
+            break
         plan = {"day": day, "slots": slots, "upgrades": upgrades}
         self.plans[day] = plan
         self._journal("plan_put", day, plan)
@@ -796,11 +1002,79 @@ class Model:
 
     # ---- reads ---------------------------------------------------------------------------
 
+    def past_exposure_row(self, record: dict, day: int, via) -> dict:
+        advisory = self.advisories[record["advisory_id"]]
+        exploited_day = advisory["exploited_day"]
+        return {"deployment_id": record["deployment_id"],
+                "advisory_id": record["advisory_id"],
+                "ecosystem": record["ecosystem"], "package": record["package"],
+                "version": record["version"], "via": via,
+                "opened_day": record["opened_day"], "fix_by": record["fix_by"],
+                "exploited": exploited_day is not None and exploited_day <= day,
+                "overdue": day > record["fix_by"]}
+
+    def state_at(self, day: int):
+        """The deployments and open exposures as they stood at the end of `day`."""
+        baseline = None
+        for candidate in self.baselines:
+            if candidate["day"] <= day:
+                baseline = candidate
+            else:
+                break
+        if baseline is None:
+            raise ApiError(422, "validation_failed",
+                           "as_of is older than the state this service knows")
+        deployments = {
+            deployment_id: {"criticality": record["criticality"],
+                            "windows": list(record["windows"]),
+                            "running": dict(record["running"])
+                            if record["running"] is not None else None,
+                            "last_scan_day": record["last_scan_day"]}
+            for deployment_id, record in baseline["deployments"].items()}
+        exposures = {key: dict(record) for key, record in baseline["exposures"].items()}
+        seq = baseline["seq"]
+        for event in self.scan_events[seq["scan"]:]:
+            if event["day"] > day:
+                continue
+            view = deployments[event["deployment_id"]]
+            view["running"] = {package_key(item["ecosystem"], item["package"]):
+                               item["version"] for item in event["packages"]}
+            view["last_scan_day"] = event["day"]
+        for event in self.change_events[seq["change"]:]:
+            if event["day"] > day:
+                continue
+            view = deployments[event["deployment_id"]]
+            if "criticality" in event:
+                view["criticality"] = event["criticality"]
+            if "windows" in event:
+                view["windows"] = list(event["windows"])
+        for event in self.exposure_events[seq["exp"]:]:
+            if event["day"] > day:
+                continue
+            key = (event["deployment_id"], event["advisory_id"])
+            if event["kind"] == "open":
+                exposures[key] = {"deployment_id": key[0], "advisory_id": key[1],
+                                  "ecosystem": event["ecosystem"],
+                                  "package": event["package"],
+                                  "version": event["version"],
+                                  "opened_day": event["opened_day"],
+                                  "fix_by": event["fix_by"]}
+            elif event["kind"] == "update":
+                if key in exposures:
+                    exposures[key]["version"] = event["version"]
+            else:
+                exposures.pop(key, None)
+        return deployments, exposures
+
     def list_exposures(self, caller: str, deployment_id=None, ecosystem=None,
-                       limit: int = 100, after=None):
+                       limit: int = 100, after=None, as_of=None):
         team_id = caller[len(TEAM_PREFIX):] if caller.startswith(TEAM_PREFIX) else None
+        if as_of is None:
+            views, exposures = None, self.exposures
+        else:
+            views, exposures = self.state_at(as_of)
         rows = []
-        for key, record in self.exposures.items():
+        for key, record in exposures.items():
             dep = self.deployments[key[0]]
             if team_id is not None and dep["team_id"] != team_id:
                 continue
@@ -816,31 +1090,53 @@ class Model:
         via_cache: dict = {}
         listed = []
         for key in page:
-            record = self.exposures[key]
+            record = exposures[key]
             deployment_id_of = key[0]
             if deployment_id_of not in via_cache:
-                via_cache[deployment_id_of] = self.via_map(
-                    self.deployments[deployment_id_of]["running"] or {})
+                running = (self.deployments[deployment_id_of]["running"] or {}) \
+                    if views is None else (views[deployment_id_of]["running"] or {})
+                via_cache[deployment_id_of] = self.via_map(running)
             via = via_cache[deployment_id_of].get(
                 package_key(record["ecosystem"], record["package"]), [])
-            listed.append(self.exposure_row(record, via=via))
+            listed.append(self.exposure_row(record, via=via) if views is None
+                          else self.past_exposure_row(record, as_of, via))
         return {"exposures": listed, "has_more": len(rows) > limit}
 
-    def get_summary(self) -> dict:
-        day = self.max_day
+    def get_summary(self, as_of=None) -> dict:
+        if as_of is None:
+            day, views, exposures = self.max_day, self.deployments, self.exposures
+        else:
+            views, exposures = self.state_at(as_of)
+            day = as_of
         open_count = overdue = exploited_open = risk = 0
-        for record in self.exposures.values():
-            dep = self.deployments[record["deployment_id"]]
+        for record in exposures.values():
+            dep = views[record["deployment_id"]]
             advisory = self.advisories[record["advisory_id"]]
             open_count += 1
+            exploited = advisory["exploited_day"] is not None \
+                and advisory["exploited_day"] <= day
             if day > record["fix_by"]:
                 overdue += 1
-            if advisory["exploited_day"] is not None:
+            if exploited:
                 exploited_open += 1
             risk += weight(dep["criticality"], advisory["severity"], advisory["exploited_day"],
                            day, record["fix_by"])
         return {"day": day, "open_exposures": open_count, "overdue": overdue,
                 "exploited_open": exploited_open, "risk": risk}
+
+    def deployment_at(self, deployment_id: str, as_of: int) -> dict:
+        views, _ = self.state_at(as_of)
+        view = views[deployment_id]
+        dep = self.deployments[deployment_id]
+        running = view["running"] or {}
+        entries = []
+        for key in sorted(running, key=lambda k: split_key(k)):
+            ecosystem, package = split_key(key)
+            entries.append({"ecosystem": ecosystem, "package": package,
+                            "version": running[key]})
+        return {"deployment_id": deployment_id, "team_id": dep["team_id"],
+                "criticality": view["criticality"], "windows": list(view["windows"]),
+                "packages": entries, "last_scan_day": view["last_scan_day"]}
 
     # ---- reset and state transfer (stage-1 §4, §13; stage-2 Upgrades) ----------------------
 
@@ -872,6 +1168,9 @@ class Model:
             self._journal("dep_put", record["deployment_id"], record)
         self.max_day = 0
         self._journal("meta", "max_day", "0")
+        self.as_of_floor = 0
+        self._journal("meta", "as_of_floor", "0")
+        self._baseline(0)
 
     def to_document(self) -> dict:
         """The export document: everything an import needs to behave as this service would."""
@@ -910,6 +1209,15 @@ class Model:
             "scan_events": [dict(event) for event in self.scan_events],
             "change_events": [dict(event) for event in self.change_events],
             "token_events": [dict(event) for event in self.token_events],
+            "history": {
+                "floor": self.as_of_floor,
+                "baselines": [{"day": baseline["day"],
+                               "deployments": baseline["deployments"],
+                               "exposures": [dict(record) for record
+                                             in baseline["exposures"].values()],
+                               "seq": dict(baseline["seq"])}
+                              for baseline in self.baselines],
+                "exposure_events": [dict(event) for event in self.exposure_events]},
         }
 
     def apply_document(self, doc: dict) -> None:
@@ -998,6 +1306,29 @@ class Model:
         for event in doc["token_events"]:
             self.token_events.append(dict(event))
             self._journal("token_event", event)
+        history = doc.get("history")
+        if history is None:
+            floor = self.max_day
+            for record in list(self.exposures.values()) + self.exposure_history:
+                floor = max(floor, record["opened_day"], record.get("closed_day", 0))
+            self.as_of_floor = floor
+            self._journal("meta", "as_of_floor", str(floor))
+            self._baseline(self.max_day)
+        else:
+            self.as_of_floor = history["floor"]
+            self._journal("meta", "as_of_floor", str(history["floor"]))
+            for baseline in history["baselines"]:
+                self.baselines.append({
+                    "day": baseline["day"],
+                    "deployments": {name: dict(record)
+                                    for name, record in baseline["deployments"].items()},
+                    "exposures": {(record["deployment_id"], record["advisory_id"]): dict(record)
+                                  for record in baseline["exposures"]},
+                    "seq": dict(baseline["seq"])})
+                self._journal("baseline_put", baseline["day"], baseline)
+            for event in history["exposure_events"]:
+                self.exposure_events.append(dict(event))
+                self._journal("exp_event", event)
 
     # ---- export documents: validation and the stage-1 takeover ----------------------------
 
@@ -1212,6 +1543,97 @@ class Model:
             if not is_int(event["day"]) or event["day"] < 0:
                 _bad(spot, "day must be an integer 0 or more")
 
+    @staticmethod
+    def _check_history(doc, where, deployment_ids, advisory_ids):
+        """The baseline snapshots and exposure audit trail of a stage-3 document."""
+        history = doc["history"]
+        spot = f"{where}.history"
+        require_object(history, {"floor", "baselines", "exposure_events"},
+                       {"floor", "baselines", "exposure_events"}, spot)
+        if not is_int(history["floor"]) or not 0 <= history["floor"] <= doc["max_day"]:
+            _bad(spot, "floor must be a day from 0 to max_day")
+        events = history["exposure_events"]
+        if not isinstance(events, list):
+            _bad(spot, "exposure_events must be a list")
+        for index, event in enumerate(events):
+            espot = f"{spot}.exposure_events[{index}]"
+            require_object(event, {"day", "kind", "deployment_id", "advisory_id",
+                                   "ecosystem", "package", "version", "opened_day", "fix_by"},
+                           {"day", "kind", "deployment_id", "advisory_id"}, espot)
+            if event["kind"] not in ("open", "update", "close"):
+                _bad(espot, "kind must be open, update or close")
+            if event["deployment_id"] not in deployment_ids:
+                _bad(espot, "unknown deployment")
+            if event["advisory_id"] not in advisory_ids:
+                _bad(espot, "unknown advisory")
+            if not is_int(event["day"]) or not 0 <= event["day"] <= doc["max_day"]:
+                _bad(espot, "day must be a day from 0 to max_day")
+            if event["kind"] == "open":
+                ecosystem = want_ecosystem(event, espot)
+                event["package"] = want_name(event, "package", espot)
+                event["version"] = want_version(event, "version", espot, ecosystem)
+                for name in ("opened_day", "fix_by"):
+                    if not is_int(event[name]) or event[name] < 0:
+                        _bad(espot, f"{name} must be an integer 0 or more")
+            elif event["kind"] == "update":
+                if not isinstance(event.get("version"), str):
+                    _bad(espot, "update needs a version")
+        baselines = history["baselines"]
+        if not isinstance(baselines, list) or not baselines:
+            _bad(spot, "baselines must be a non-empty list")
+        last = -1
+        for index, baseline in enumerate(baselines):
+            bspot = f"{spot}.baselines[{index}]"
+            require_object(baseline, {"day", "deployments", "exposures", "seq"},
+                           {"day", "deployments", "exposures", "seq"}, bspot)
+            if not is_int(baseline["day"]) or not 0 <= baseline["day"] <= doc["max_day"]:
+                _bad(bspot, "day must be a day from 0 to max_day")
+            if baseline["day"] < last:
+                _bad(bspot, "baselines must be in day order")
+            last = baseline["day"]
+            deployments = baseline["deployments"]
+            if not isinstance(deployments, dict) or set(deployments) != deployment_ids:
+                _bad(bspot, "deployments must name every deployment once")
+            for record in deployments.values():
+                require_object(record, {"criticality", "windows", "running", "last_scan_day"},
+                               {"criticality", "windows", "running", "last_scan_day"}, bspot)
+                if not is_int(record["criticality"]) or not 1 <= record["criticality"] <= 5:
+                    _bad(bspot, "criticality must be an integer 1..5")
+                if not isinstance(record["windows"], list):
+                    _bad(bspot, "windows must be a list")
+                if record["running"] is not None and not isinstance(record["running"], dict):
+                    _bad(bspot, "running must be an object or null")
+                if record["last_scan_day"] is not None \
+                        and (not is_int(record["last_scan_day"])
+                             or record["last_scan_day"] < 0):
+                    _bad(bspot, "last_scan_day must be an integer or null")
+            seq = baseline["seq"]
+            require_object(seq, {"scan", "change", "exp"}, {"scan", "change", "exp"}, bspot)
+            limits = {"scan": len(doc["scan_events"]), "change": len(doc["change_events"]),
+                      "exp": len(events)}
+            for name, limit in limits.items():
+                if not is_int(seq[name]) or not 0 <= seq[name] <= limit:
+                    _bad(bspot, f"seq.{name} is out of range")
+            exposures = Model._rows(
+                baseline, "exposures",
+                {"deployment_id", "advisory_id", "ecosystem", "package", "version",
+                 "opened_day", "fix_by"},
+                {"deployment_id", "advisory_id", "ecosystem", "package", "version",
+                 "opened_day", "fix_by"}, bspot)
+            for record in exposures:
+                record["deployment_id"] = want_id(record, "deployment_id", bspot)
+                record["advisory_id"] = want_id(record, "advisory_id", bspot)
+                if record["deployment_id"] not in deployment_ids:
+                    _bad(bspot, "unknown deployment")
+                if record["advisory_id"] not in advisory_ids:
+                    _bad(bspot, "unknown advisory")
+                ecosystem = want_ecosystem(record, bspot)
+                record["package"] = want_name(record, "package", bspot)
+                record["version"] = want_version(record, "version", bspot, ecosystem)
+                for name in ("opened_day", "fix_by"):
+                    if not is_int(record[name]) or record[name] < 0:
+                        _bad(bspot, f"{name} must be an integer 0 or more")
+
     # ---- stage-2 document -------------------------------------------------------------------
 
     @staticmethod
@@ -1221,6 +1643,8 @@ class Model:
                  "releases", "advisories", "exposures", "exposure_history", "plans",
                  "idempotency", "yanks", "freezes", "scan_events", "change_events",
                  "token_events"}
+        if stage3:
+            names.add("history")
         team_ids, deployment_ids, tokens = Model._check_base(doc, where, names)
         Model._check_tokens_consistency(doc, where, team_ids, tokens)
         release_fields = {"ecosystem", "package", "version", "day"}
@@ -1389,6 +1813,8 @@ class Model:
         callers = {"feed", "scanner", "ops"} | {f"team:{t}" for t in team_ids}
         Model._check_idempotency(doc, where, callers)
         Model._check_events(doc, where, deployment_ids)
+        if stage3:
+            Model._check_history(doc, where, deployment_ids, advisory_ids)
 
         # Self-consistency: the document must be one this service could have produced.
         recorded_days = [release["day"] for release in releases]
