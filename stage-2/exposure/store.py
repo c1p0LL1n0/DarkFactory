@@ -251,7 +251,8 @@ class Store:
         for deployment_id, from_day, until_day, day in self.conn.execute(
                 "SELECT deployment_id, from_day, until_day, day FROM freezes ORDER BY id"):
             model.freezes.setdefault(deployment_id, []).append(
-                {"from": from_day, "until": until_day, "day": day})
+                {"deployment_id": deployment_id, "from": from_day,
+                 "until": until_day, "day": day})
         for deployment_id, day, packages in self.conn.execute(
                 "SELECT deployment_id, day, packages FROM scan_events ORDER BY id"):
             model.scan_events.append({"deployment_id": deployment_id, "day": day,

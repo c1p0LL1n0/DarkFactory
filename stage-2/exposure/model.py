@@ -892,11 +892,11 @@ class Model:
             key = package_key(record["ecosystem"], record["package"])
             at = order(record["ecosystem"], record["version"])
             self.yanked.setdefault(key, set()).add(at)
+            self.yanks.append(dict(record))
             self._journal("yank_put", record["ecosystem"], record["package"],
                           record["version"], record["day"])
         for record in doc["freezes"]:
-            self.freezes.setdefault(record["deployment_id"], []).append(
-                {"from": record["from"], "until": record["until"], "day": record["day"]})
+            self.freezes.setdefault(record["deployment_id"], []).append(dict(record))
             self._journal("freeze_put", record["deployment_id"], record)
         for event in doc["scan_events"]:
             self.scan_events.append(dict(event))
