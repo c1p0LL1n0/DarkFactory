@@ -426,7 +426,8 @@ class Handler(BaseHTTPRequestHandler):
         if as_of is None or not INTEGER_RE.fullmatch(raw):
             raise ApiError(422, "validation_failed", "known requires as_of and must be a day")
         value = int(raw)
-        floor = max(as_of, model.as_of_floor)
+        floor = max(as_of, model.as_of_floor,
+                    model.legacy_floor if model.legacy_floor is not None else 0)
         if value < floor or value > model.max_day:
             raise ApiError(422, "validation_failed",
                            f"known must be a day from {floor} to {model.max_day}")

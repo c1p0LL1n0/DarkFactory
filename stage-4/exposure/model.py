@@ -1354,13 +1354,12 @@ class Model:
                     return True
             return False
 
-        passes = 0
-        while passes < 4:
+        # Rule 4 is a fixed point, not a four-pass approximation: after every repair set,
+        # walk the ranked exposures again and stop only when neither pass can add an upgrade.
+        while True:
             if walk():
-                passes += 1
                 continue
             if repair():
-                passes += 1
                 continue
             break
         plan = {"day": day, "slots": slots, "upgrades": upgrades}
@@ -2175,12 +2174,11 @@ class Model:
             if key in release_orders and at in release_orders[key]:
                 _bad(spot, "the same version is released twice")
             release_orders.setdefault(key, set()).add(at)
-        advisories = Model._rows(
-            doc, "advisories",
-            {"advisory_id", "ecosystem", "package", "ranges", "severity", "likelihood",
-             "published_day", "exploited_day"},
-            {"advisory_id", "ecosystem", "package", "ranges", "severity", "likelihood",
-             "published_day", "exploited_day"}, where)
+        advisory_fields = {"advisory_id", "ecosystem", "package", "ranges", "severity",
+                           "likelihood", "published_day", "exploited_day"}
+        if stage4:
+            advisory_fields |= {"amended_day", "withdrawn_day"}
+        advisories = Model._rows(doc, "advisories", advisory_fields, advisory_fields, where)
         advisory_ids, advisory_parsed = set(), {}
         for advisory in advisories:
             spot = f"{where}.advisories"
@@ -2193,7 +2191,10 @@ class Model:
                 _bad(spot, "severity must be an integer 0..100")
             if not is_int(advisory["likelihood"]) or not 0 <= advisory["likelihood"] <= 1000:
                 _bad(spot, "likelihood must be an integer 0..1000")
-            for key in ("published_day", "exploited_day"):
+            day_fields = ["published_day", "exploited_day"]
+            if stage4:
+                day_fields += ["amended_day", "withdrawn_day"]
+            for key in day_fields:
                 value = advisory[key]
                 if value is not None and (not is_int(value) or value < 0):
                     _bad(spot, f"{key} must be an integer or null")
@@ -2320,7 +2321,7 @@ class Model:
                 _bad(spot, "day <= from <= until is required")
         callers = {"feed", "scanner", "ops"} | {f"team:{t}" for t in team_ids}
         Model._check_idempotency(doc, where, callers)
-        Model._check_events(doc, where, deployment_ids)
+        Model._check_events(doc, where, deployment_ids, stage4=stage4)
         if stage3:
             Model._check_history(doc, where, deployment_ids, advisory_ids)
 
@@ -2336,11 +2337,12 @@ class Model:
         recorded_days += [plan["day"] for plan in plans]
         recorded_days += [record["day"] for record in yanks]
         recorded_days += [record["day"] for record in freezes]
-        if recorded_days:
-            if max(recorded_days) != doc["max_day"]:
+        if not stage4:
+            if recorded_days:
+                if max(recorded_days) != doc["max_day"]:
+                    _bad(where, "max_day disagrees with the recorded operations")
+            elif doc["max_day"] != 0:
                 _bad(where, "max_day disagrees with the recorded operations")
-        elif doc["max_day"] != 0:
-            _bad(where, "max_day disagrees with the recorded operations")
         deployment_by_id = {deployment["deployment_id"]: deployment for deployment in
                             doc["deployments"]}
         advisory_by_id = {advisory["advisory_id"]: advisory for advisory in advisories}
@@ -2353,10 +2355,12 @@ class Model:
             if record["ecosystem"] != advisory["ecosystem"] \
                     or record["package"] != advisory["package"]:
                 _bad(spot, "exposure package differs from its advisory's")
-            if record["fix_by"] != record["opened_day"] + fix_days(advisory["severity"]):
+            if not stage4 and record["fix_by"] != \
+                    record["opened_day"] + fix_days(advisory["severity"]):
                 _bad(spot, "fix_by disagrees with the advisory's severity")
-            if not versions.inside(record["ecosystem"], record["version"],
-                                   advisory_parsed[record["advisory_id"]]):
+            if not stage4 and not versions.inside(
+                    record["ecosystem"], record["version"],
+                    advisory_parsed[record["advisory_id"]]):
                 _bad(spot, "exposure version lies outside its advisory's ranges")
             if record["opened_day"] > doc["max_day"]:
                 _bad(spot, "an exposure opened after the highest accepted day")
@@ -2369,6 +2373,143 @@ class Model:
         for record in history:
             if record["closed_day"] < record["opened_day"]:
                 _bad(f"{where}.exposure_history", "closed_day precedes opened_day")
+
+    @staticmethod
+    def _validate_stage4_history(doc) -> None:
+        """Validate the acceptance-ordered part of a native stage-4 document."""
+        where = "document.stage4"
+        extra = doc["stage4"]
+        names = {"sequence", "legacy_floor", "request_events", "advisory_events",
+                 "exploit_events", "acceptances", "timelines", "base_timelines"}
+        require_object(extra, names, names, where)
+        if not is_int(extra["sequence"]) or extra["sequence"] < 0:
+            _bad(where, "sequence must be an integer 0 or more")
+        sequence = extra["sequence"]
+        floor = extra["legacy_floor"]
+        if not is_int(floor) or floor < -1 or floor > doc["max_day"]:
+            _bad(where, "legacy_floor must be -1 or a recorded day")
+        advisories = {record["advisory_id"]: record for record in doc["advisories"]}
+        deployment_ids = {record["deployment_id"] for record in doc["deployments"]}
+
+        def event_day_seq(event, spot):
+            if not is_int(event["day"]) or not 0 <= event["day"] <= doc["max_day"]:
+                _bad(spot, "day must be a recorded day")
+            if not is_int(event["seq"]) or not 0 <= event["seq"] <= sequence:
+                _bad(spot, "seq is out of range")
+
+        requests = extra["request_events"]
+        if not isinstance(requests, list):
+            _bad(where, "request_events must be a list")
+        previous = -1
+        for index, event in enumerate(requests):
+            spot = f"{where}.request_events[{index}]"
+            require_object(event, {"day", "seq"}, {"day", "seq"}, spot)
+            event_day_seq(event, spot)
+            if event["seq"] <= previous:
+                _bad(spot, "acceptance sequence must be increasing")
+            previous = event["seq"]
+        if sequence and (not requests or requests[-1]["seq"] != sequence):
+            _bad(where, "sequence disagrees with request_events")
+        if requests and max(event["day"] for event in requests) != doc["max_day"]:
+            _bad(where, "max_day disagrees with request_events")
+
+        events = extra["advisory_events"]
+        if not isinstance(events, list):
+            _bad(where, "advisory_events must be a list")
+        for index, event in enumerate(events):
+            spot = f"{where}.advisory_events[{index}]"
+            kind = event.get("kind") if isinstance(event, dict) else None
+            allowed = {"advisory_id", "kind", "day", "seq"}
+            required = set(allowed)
+            if kind in ("publish", "amend"):
+                allowed |= {"ranges", "severity"}
+                required |= {"ranges", "severity"}
+            elif kind != "withdraw":
+                _bad(spot, "kind must be publish, amend or withdraw")
+            require_object(event, allowed, required, spot)
+            if event["advisory_id"] not in advisories:
+                _bad(spot, "unknown advisory")
+            event_day_seq(event, spot)
+            if kind != "withdraw":
+                ecosystem = advisories[event["advisory_id"]]["ecosystem"]
+                want_ranges(event, spot, ecosystem)
+                if not is_int(event["severity"]) or not 0 <= event["severity"] <= 100:
+                    _bad(spot, "severity must be an integer 0..100")
+
+        exploits = extra["exploit_events"]
+        if not isinstance(exploits, list):
+            _bad(where, "exploit_events must be a list")
+        for index, event in enumerate(exploits):
+            spot = f"{where}.exploit_events[{index}]"
+            fields = {"advisory_id", "day", "seq", "exploited_day"}
+            require_object(event, fields, fields, spot)
+            if event["advisory_id"] not in advisories:
+                _bad(spot, "unknown advisory")
+            event_day_seq(event, spot)
+            if not is_int(event["exploited_day"]) or event["exploited_day"] < 0:
+                _bad(spot, "exploited_day must be an integer 0 or more")
+
+        acceptances = extra["acceptances"]
+        if not isinstance(acceptances, list):
+            _bad(where, "acceptances must be a list")
+        for index, record in enumerate(acceptances):
+            spot = f"{where}.acceptances[{index}]"
+            fields = {"deployment_id", "advisory_id", "from", "until", "seq"}
+            require_object(record, fields, fields, spot)
+            if record["deployment_id"] not in deployment_ids \
+                    or record["advisory_id"] not in advisories:
+                _bad(spot, "unknown deployment or advisory")
+            for key in ("from", "until"):
+                if not is_int(record[key]) or record[key] < 0:
+                    _bad(spot, f"{key} must be an integer 0 or more")
+            if record["until"] < record["from"]:
+                _bad(spot, "until precedes from")
+            if not is_int(record["seq"]) or not 0 <= record["seq"] <= sequence:
+                _bad(spot, "seq is out of range")
+
+        def check_timelines(value, spot):
+            if not isinstance(value, dict) or not set(value) <= deployment_ids:
+                _bad(spot, "timelines must be an object keyed by known deployments")
+            for deployment_id, live in value.items():
+                lspot = f"{spot}.{deployment_id}"
+                fields = {"running", "held", "made", "via"}
+                require_object(live, fields, fields, lspot)
+                if not isinstance(live["running"], dict) or not isinstance(live["via"], dict) \
+                        or not isinstance(live["held"], dict) or not isinstance(live["made"], list):
+                    _bad(lspot, "invalid timeline containers")
+                made = {}
+                for record in live["made"]:
+                    rfields = {"eid", "advisory_id", "key", "opened_day",
+                               "closed_day", "changes"}
+                    require_object(record, rfields, rfields, lspot)
+                    if not is_int(record["eid"]) or record["eid"] in made:
+                        _bad(lspot, "invalid or repeated exposure eid")
+                    advisory = advisories.get(record["advisory_id"])
+                    if advisory is None:
+                        _bad(lspot, "unknown advisory")
+                    if record["key"] != package_key(advisory["ecosystem"], advisory["package"]):
+                        _bad(lspot, "exposure package differs from advisory")
+                    if not is_int(record["opened_day"]) or record["opened_day"] < 0:
+                        _bad(lspot, "opened_day must be an integer 0 or more")
+                    closed = record["closed_day"]
+                    if closed is not None and (not is_int(closed) or closed < record["opened_day"]):
+                        _bad(lspot, "invalid closed_day")
+                    if not isinstance(record["changes"], list) or not record["changes"]:
+                        _bad(lspot, "an exposure needs changes")
+                    for change in record["changes"]:
+                        if not isinstance(change, list) or len(change) != 3 \
+                                or not is_int(change[0]) or change[0] < 0 \
+                                or not is_version(advisory["ecosystem"], change[1]) \
+                                or not isinstance(change[2], list):
+                            _bad(lspot, "invalid exposure change")
+                    made[record["eid"]] = record
+                for advisory_id, record in live["held"].items():
+                    if advisory_id not in advisories or not isinstance(record, dict) \
+                            or record.get("eid") not in made:
+                        _bad(lspot, "held exposure is not in made")
+
+        check_timelines(extra["timelines"], f"{where}.timelines")
+        check_timelines(extra["base_timelines"], f"{where}.base_timelines")
 
     # ---- stage-1 document -------------------------------------------------------------------
 
