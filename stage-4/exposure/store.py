@@ -67,7 +67,7 @@ CREATE TABLE IF NOT EXISTS freezes (
 );
 CREATE TABLE IF NOT EXISTS scan_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, deployment_id TEXT NOT NULL, day INTEGER NOT NULL,
-    packages TEXT NOT NULL
+    packages TEXT NOT NULL, seq INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS change_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, deployment_id TEXT NOT NULL, day INTEGER NOT NULL,
@@ -82,11 +82,34 @@ CREATE TABLE IF NOT EXISTS baselines (
 CREATE TABLE IF NOT EXISTS exposure_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT, day INTEGER NOT NULL, doc TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS advisory_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, day INTEGER NOT NULL, seq INTEGER NOT NULL,
+    doc TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS exploit_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, day INTEGER NOT NULL, seq INTEGER NOT NULL,
+    doc TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS acceptances (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, seq INTEGER NOT NULL, doc TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS request_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT, day INTEGER NOT NULL, seq INTEGER NOT NULL,
+    doc TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS timelines (
+    deployment_id TEXT PRIMARY KEY, doc TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS base_timelines (
+    deployment_id TEXT PRIMARY KEY, doc TEXT NOT NULL
+);
 """
 
 _TABLES = ("meta", "teams", "deployments", "tokens", "all_tokens", "releases", "advisories",
            "exposures", "exposure_history", "plans", "idempotency", "yanks", "freezes",
-           "scan_events", "change_events", "token_events", "baselines", "exposure_events")
+           "scan_events", "change_events", "token_events", "baselines", "exposure_events",
+           "advisory_events", "exploit_events", "acceptances", "request_events",
+           "timelines", "base_timelines")
 
 
 class Store:
@@ -104,6 +127,10 @@ class Store:
         if "requires" not in columns:      # a stage-2 database keeps its releases
             self.conn.execute(
                 "ALTER TABLE releases ADD COLUMN requires TEXT NOT NULL DEFAULT '[]'")
+        scan_columns = {row[1] for row in self.conn.execute("PRAGMA table_info(scan_events)")}
+        if "seq" not in scan_columns:
+            self.conn.execute(
+                "ALTER TABLE scan_events ADD COLUMN seq INTEGER NOT NULL DEFAULT 0")
         self.conn.commit()
 
     def close(self) -> None:
@@ -182,9 +209,16 @@ class Store:
                 " VALUES (?, ?, ?, ?)",
                 (operation[1], freeze["from"], freeze["until"], freeze["day"]))
         elif kind == "scan_event":
+            if len(operation) == 2:
+                event = operation[1]
+                deployment_id, day = event["deployment_id"], event["day"]
+                packages, seq = event["packages"], event.get("seq", 0)
+            else:  # a legacy document being upgraded
+                deployment_id, day, packages, seq = *operation[1:], 0
             self.conn.execute(
-                "INSERT INTO scan_events (deployment_id, day, packages) VALUES (?, ?, ?)",
-                (operation[1], operation[2], json.dumps(operation[3])))
+                "INSERT INTO scan_events (deployment_id, day, packages, seq)"
+                " VALUES (?, ?, ?, ?)",
+                (deployment_id, day, json.dumps(packages), seq))
         elif kind == "change_event":
             self.conn.execute(
                 "INSERT INTO change_events (deployment_id, day, doc) VALUES (?, ?, ?)",
@@ -198,6 +232,40 @@ class Store:
         elif kind == "exp_event":
             self.conn.execute("INSERT INTO exposure_events (day, doc) VALUES (?, ?)",
                               (operation[1]["day"], json.dumps(operation[1])))
+        elif kind == "advisory_event":
+            event = operation[1]
+            self.conn.execute(
+                "INSERT INTO advisory_events (day, seq, doc) VALUES (?, ?, ?)",
+                (event["day"], event["seq"], json.dumps(event)))
+        elif kind == "exploit_event":
+            event = operation[1]
+            self.conn.execute(
+                "INSERT INTO exploit_events (day, seq, doc) VALUES (?, ?, ?)",
+                (event["day"], event["seq"], json.dumps(event)))
+        elif kind == "acceptance_put":
+            self.conn.execute("INSERT INTO acceptances (seq, doc) VALUES (?, ?)",
+                              (operation[1]["seq"], json.dumps(operation[1])))
+        elif kind == "request_event":
+            event = operation[1]
+            self.conn.execute(
+                "INSERT INTO request_events (day, seq, doc) VALUES (?, ?, ?)",
+                (event["day"], event["seq"], json.dumps(event)))
+        elif kind == "timeline_put":
+            if operation[2] is None:
+                self.conn.execute("DELETE FROM timelines WHERE deployment_id = ?",
+                                  (operation[1],))
+            else:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO timelines (deployment_id, doc) VALUES (?, ?)",
+                    (operation[1], json.dumps(operation[2])))
+        elif kind == "base_timeline_put":
+            if operation[2] is None:
+                self.conn.execute("DELETE FROM base_timelines WHERE deployment_id = ?",
+                                  (operation[1],))
+            else:
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO base_timelines (deployment_id, doc) VALUES (?, ?)",
+                    (operation[1], json.dumps(operation[2])))
         else:  # pragma: no cover - the model only journals known operations
             raise ValueError(f"unknown journal operation: {kind!r}")
 
@@ -272,10 +340,10 @@ class Store:
             model.freezes.setdefault(deployment_id, []).append(
                 {"deployment_id": deployment_id, "from": from_day,
                  "until": until_day, "day": day})
-        for deployment_id, day, packages in self.conn.execute(
-                "SELECT deployment_id, day, packages FROM scan_events ORDER BY id"):
+        for deployment_id, day, packages, seq in self.conn.execute(
+                "SELECT deployment_id, day, packages, seq FROM scan_events ORDER BY id"):
             model.scan_events.append({"deployment_id": deployment_id, "day": day,
-                                      "packages": json.loads(packages)})
+                                      "seq": seq, "packages": json.loads(packages)})
         for deployment_id, day, doc in self.conn.execute(
                 "SELECT deployment_id, day, doc FROM change_events ORDER BY id"):
             model.change_events.append(json.loads(doc))
@@ -307,4 +375,28 @@ class Store:
                 "seq": {"scan": len(model.scan_events),
                         "change": len(model.change_events), "exp": 0}})
             model.as_of_floor = model.max_day
+
+        for (doc,) in self.conn.execute("SELECT doc FROM advisory_events ORDER BY id"):
+            model.advisory_events.append(json.loads(doc))
+        for (doc,) in self.conn.execute("SELECT doc FROM exploit_events ORDER BY id"):
+            model.exploit_events.append(json.loads(doc))
+        for (doc,) in self.conn.execute("SELECT doc FROM acceptances ORDER BY id"):
+            model.acceptances.append(json.loads(doc))
+        for (doc,) in self.conn.execute("SELECT doc FROM request_events ORDER BY id"):
+            model.request_events.append(json.loads(doc))
+        for deployment_id, doc in self.conn.execute("SELECT deployment_id, doc FROM timelines"):
+            model.timelines[deployment_id] = model._normalize_timeline(json.loads(doc))
+        for deployment_id, doc in self.conn.execute(
+                "SELECT deployment_id, doc FROM base_timelines"):
+            model.base_timelines[deployment_id] = model._normalize_timeline(json.loads(doc))
+        sequence = self.conn.execute("SELECT value FROM meta WHERE key = 'sequence'").fetchone()
+        if sequence is not None:
+            model.sequence = int(sequence[0])
+            legacy = self.conn.execute(
+                "SELECT value FROM meta WHERE key = 'legacy_floor'").fetchone()
+            model.legacy_floor = None if legacy is None or int(legacy[0]) < 0 else int(legacy[0])
+            model.exposures.clear()
+            model.exposure_history.clear()
+            for deployment_id in model.deployments:
+                model._sync_deployment(deployment_id, persist=False)
         return True

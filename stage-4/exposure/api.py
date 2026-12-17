@@ -111,7 +111,8 @@ class Handler(BaseHTTPRequestHandler):
         # Every other endpoint needs a known token (§5).
         caller = self._caller()
 
-        if name in ("releases", "advisories", "advisories_exploited", "scans", "changes",
+        if name in ("releases", "advisories", "advisories_exploited", "advisories_amendments",
+                    "advisories_withdrawal", "acceptances", "scans", "changes",
                     "tokens", "plans", "yanks", "freezes"):
             return self._idempotent_post(name, caller, params, raw_body)
 
@@ -143,7 +144,8 @@ class Handler(BaseHTTPRequestHandler):
             query = parse_qs(split.query, keep_blank_values=True)
             with self.server.lock:
                 as_of = self._as_of(self.server.model, query.get("as_of", [None])[0])
-                summary = self.server.model.get_summary(as_of)
+                known = self._known(self.server.model, query.get("known", [None])[0], as_of)
+                summary = self.server.model.get_summary(as_of, known)
             return 200, summary
 
         if name == "advisory_get":
@@ -249,7 +251,7 @@ class Handler(BaseHTTPRequestHandler):
             self._post_permission(name, caller)
             self._path_ids(name, model, params)
             body = self._parse_body(raw_body)
-            data = self._validate(name, body)
+            data = self._validate(name, body, model, params)
             key = self._idempotency_key()
             text = canonical(body)
             record = model.idempotency.get((caller, key))
@@ -268,11 +270,12 @@ class Handler(BaseHTTPRequestHandler):
             return status, payload
 
     def _post_permission(self, name: str, caller: str) -> None:
-        if name in ("releases", "advisories", "advisories_exploited", "yanks"):
+        if name in ("releases", "advisories", "advisories_exploited",
+                    "advisories_amendments", "advisories_withdrawal", "yanks"):
             self._require(caller, (FEED,))
         elif name == "scans":
             self._require(caller, (SCANNER,))
-        elif name == "freezes":
+        elif name in ("freezes", "acceptances"):
             self._require(caller, ("ops", "team"))
         else:   # changes, tokens, plans
             self._require(caller, (OPS,))
@@ -283,19 +286,27 @@ class Handler(BaseHTTPRequestHandler):
             deployment_id = params["deployment_id"]
             if deployment_id not in model.deployments:
                 raise ApiError(404, "not_found", f"unknown deployment {deployment_id}")
-        elif name in ("advisories_exploited",):
+        elif name in ("advisories_exploited", "advisories_amendments",
+                      "advisories_withdrawal"):
             advisory_id = params["advisory_id"]
             if advisory_id not in model.advisories:
                 raise ApiError(404, "not_found", f"unknown advisory {advisory_id}")
 
     @staticmethod
-    def _validate(name: str, body):
+    def _validate(name: str, body, model: Model, params: dict):
         if name in ("releases", "yanks"):
             return Model.validate_release(body)
         if name == "advisories":
             return Model.validate_advisory(body)
         if name == "advisories_exploited":
             return Model.validate_exploited(body)
+        if name == "advisories_amendments":
+            advisory = model.advisories[params["advisory_id"]]
+            return Model.validate_amendment(body, advisory["ecosystem"])
+        if name == "advisories_withdrawal":
+            return Model.validate_withdrawal(body)
+        if name == "acceptances":
+            return Model.validate_acceptance(body)
         if name == "scans":
             return Model.validate_scan(body)
         if name == "changes":
@@ -314,6 +325,12 @@ class Handler(BaseHTTPRequestHandler):
             return model.op_advisory(data)
         if name == "advisories_exploited":
             return model.op_exploited(params["advisory_id"], data)
+        if name == "advisories_amendments":
+            return model.op_amendment(params["advisory_id"], data)
+        if name == "advisories_withdrawal":
+            return model.op_withdrawal(params["advisory_id"], data)
+        if name == "acceptances":
+            return model.op_acceptance(caller, data)
         if name == "scans":
             return model.op_scan(params["deployment_id"], data)
         if name == "changes":
@@ -383,9 +400,10 @@ class Handler(BaseHTTPRequestHandler):
                                    "ecosystem must be plain, wren, heron or crane")
                 ecosystem = ecosystem_raw
             as_of = self._as_of(model, query.get("as_of", [None])[0])
+            known = self._known(model, query.get("known", [None])[0], as_of)
             return model.list_exposures(caller, deployment_id=deployment_id or None,
                                         ecosystem=ecosystem, limit=limit, after=after,
-                                        as_of=as_of)
+                                        as_of=as_of, known=known)
 
     @staticmethod
     def _as_of(model: Model, raw):
@@ -398,6 +416,20 @@ class Handler(BaseHTTPRequestHandler):
         if value > model.max_day or value < model.as_of_floor:
             raise ApiError(422, "validation_failed",
                            f"as_of must be a day from {model.as_of_floor} to {model.max_day}")
+        return value
+
+    @staticmethod
+    def _known(model: Model, raw, as_of):
+        """The known query parameter, validated after as_of as stage 4 requires."""
+        if raw is None:
+            return None
+        if as_of is None or not INTEGER_RE.fullmatch(raw):
+            raise ApiError(422, "validation_failed", "known requires as_of and must be a day")
+        value = int(raw)
+        floor = max(as_of, model.as_of_floor)
+        if value < floor or value > model.max_day:
+            raise ApiError(422, "validation_failed",
+                           f"known must be a day from {floor} to {model.max_day}")
         return value
 
     # ---- sending -----------------------------------------------------------------------------------
@@ -453,11 +485,19 @@ def _match(method: str, segments: list):
             return "yanks", {}
         if segments == ["freezes"]:
             return "freezes", {}
+        if segments == ["acceptances"]:
+            return "acceptances", {}
         if segments == ["advisories"]:
             return "advisories", {}
         if len(segments) == 3 and segments[0] == "advisories" and segments[1] \
                 and segments[2] == "exploited":
             return "advisories_exploited", {"advisory_id": segments[1]}
+        if len(segments) == 3 and segments[0] == "advisories" and segments[1] \
+                and segments[2] == "amendments":
+            return "advisories_amendments", {"advisory_id": segments[1]}
+        if len(segments) == 3 and segments[0] == "advisories" and segments[1] \
+                and segments[2] == "withdrawal":
+            return "advisories_withdrawal", {"advisory_id": segments[1]}
         if len(segments) == 3 and segments[0] == "deployments" and segments[1] \
                 and segments[2] == "scans":
             return "scans", {"deployment_id": segments[1]}

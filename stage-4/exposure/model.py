@@ -14,6 +14,7 @@ only; all version arithmetic is exact and in the ecosystem's order.
 
 from __future__ import annotations
 
+import copy
 import re
 
 from . import versions
@@ -22,6 +23,7 @@ from .versions import ECOSYSTEMS, NotAVersion, is_version, order
 FORMAT1 = "exposure-stage1-v1"
 FORMAT2 = "exposure-stage2-v1"
 FORMAT3 = "exposure-stage3-v1"
+FORMAT4 = "exposure-stage4-v1"
 
 FEED, SCANNER, OPS = "feed", "scanner", "ops"
 TEAM_PREFIX = "team:"
@@ -212,6 +214,18 @@ class Model:
         self.exposure_events: list = []       # open / update / close, in order
         self.as_of_floor = 0                 # the oldest day as_of may read
 
+        # Stage 4: raw events carry their service-acceptance sequence. Timelines retain
+        # every exposure interval and its end-of-day versions/via, so late scans can
+        # rewrite the past and `known` can replay an acceptance-history prefix.
+        self.sequence = 0
+        self.request_events: list = []        # every accepted mutation: {day, seq}
+        self.advisory_events: list = []       # publish / amend / withdraw moments
+        self.exploit_events: list = []        # late exploit reports, with `since`
+        self.acceptances: list = []
+        self.timelines: dict = {}             # deployment -> running/held/made/via
+        self.base_timelines: dict = {}        # imported legacy state at legacy_floor
+        self.legacy_floor = None              # no late scan below this after an import
+
     def _journal(self, *operation) -> None:
         self.journal.append(operation)
 
@@ -330,8 +344,40 @@ class Model:
     @staticmethod
     def validate_exploited(body) -> dict:
         where = "body"
-        require_object(body, {"day"}, {"day"}, where)
-        return {"day": want_int(body, "day", where, low=0)}
+        require_object(body, {"day", "since"}, {"day"}, where)
+        data = {"day": want_int(body, "day", where, low=0)}
+        if "since" in body:
+            data["since"] = want_int(body, "since", where, low=0, high=data["day"])
+        return data
+
+    @staticmethod
+    def validate_amendment(body, ecosystem: str) -> dict:
+        where = "body"
+        require_object(body, {"day", "ranges", "severity"}, {"day"}, where)
+        if "ranges" not in body and "severity" not in body:
+            _bad(where, "an amendment needs ranges and/or severity")
+        data = {"day": want_int(body, "day", where, low=0)}
+        if "ranges" in body:
+            data["ranges"], data["ranges_parsed"] = want_ranges(body, where, ecosystem)
+        if "severity" in body:
+            data["severity"] = want_int(body, "severity", where, low=0, high=100)
+        return data
+
+    @staticmethod
+    def validate_withdrawal(body) -> dict:
+        require_object(body, {"day"}, {"day"}, "body")
+        return {"day": want_int(body, "day", "body", low=0)}
+
+    @staticmethod
+    def validate_acceptance(body) -> dict:
+        where = "body"
+        require_object(body, {"deployment_id", "advisory_id", "until", "day"},
+                       {"deployment_id", "advisory_id", "until", "day"}, where)
+        data = {"deployment_id": want_id(body, "deployment_id", where),
+                "advisory_id": want_id(body, "advisory_id", where),
+                "day": want_int(body, "day", where, low=0)}
+        data["until"] = want_int(body, "until", where, low=data["day"])
+        return data
 
     @staticmethod
     def validate_scan(body) -> dict:
@@ -478,7 +524,9 @@ class Model:
                 "package": advisory["package"], "ranges": advisory["ranges"],
                 "severity": advisory["severity"], "likelihood": advisory["likelihood"],
                 "published_day": advisory["published_day"],
-                "exploited_day": advisory["exploited_day"]}
+                "exploited_day": advisory["exploited_day"],
+                "amended_day": advisory.get("amended_day"),
+                "withdrawn_day": advisory.get("withdrawn_day")}
 
     def requirements_of(self, key: str, version: str) -> list:
         """What the release of `key` that `version` is the same version as requires."""
@@ -532,6 +580,12 @@ class Model:
                            f"day {day} is lower than the highest accepted day {self.max_day}")
 
     def _accept(self, day: int) -> None:
+        """Commit one acceptance-order position for a successful mutating request."""
+        self.sequence += 1
+        event = {"day": day, "seq": self.sequence}
+        self.request_events.append(event)
+        self._journal("request_event", event)
+        self._journal("meta", "sequence", str(self.sequence))
         if day > self.max_day:
             self.max_day = day
             self._journal("meta", "max_day", str(day))
@@ -565,6 +619,256 @@ class Model:
         self._exposure_event({"day": day, "kind": "close", "deployment_id": key[0],
                               "advisory_id": key[1]})
 
+    # ---- stage-4 exposure timelines ----------------------------------------------------------
+
+    @staticmethod
+    def _normalize_timeline(live):
+        """Restore held/made record aliases after a JSON round trip."""
+        if live is None:
+            return None
+        made = {record["eid"]: record for record in live.get("made", [])}
+        live["held"] = {advisory_id: made[record["eid"]]
+                        for advisory_id, record in live.get("held", {}).items()}
+        live.setdefault("running", {})
+        live.setdefault("via", {})
+        return live
+
+    def _covering(self, advisory_id: str, at: tuple, cutoff=None):
+        """Ranges and severity at (day, seq), or None before publication/after withdrawal."""
+        found = None
+        for event in self.advisory_events:
+            if event["advisory_id"] != advisory_id or \
+                    (cutoff is not None and event["seq"] > cutoff) or \
+                    (event["day"], event["seq"]) > at:
+                continue
+            if event["kind"] == "withdraw":
+                found = None
+            else:
+                found = (event["ranges"], event["severity"])
+        return found
+
+    def _severity_on(self, advisory_id: str, day: int, cutoff=None) -> int:
+        severity = self.advisories[advisory_id]["severity"]
+        for event in self.advisory_events:
+            if event["advisory_id"] == advisory_id and event["kind"] != "withdraw" \
+                    and event["day"] <= day and (cutoff is None or event["seq"] <= cutoff):
+                severity = event["severity"]
+        return severity
+
+    def _exploited_on(self, advisory_id: str, cutoff=None):
+        found = None
+        for event in self.exploit_events:
+            if event["advisory_id"] == advisory_id and \
+                    (cutoff is None or event["seq"] <= cutoff):
+                found = event["exploited_day"]
+        return found
+
+    def _accepted_until(self, deployment_id: str, advisory_id: str, day: int, cutoff=None):
+        return max((record["until"] for record in self.acceptances
+                    if record["deployment_id"] == deployment_id
+                    and record["advisory_id"] == advisory_id
+                    and record["from"] <= day <= record["until"]
+                    and (cutoff is None or record["seq"] <= cutoff)), default=None)
+
+    def accepted_until(self, deployment_id: str, advisory_id: str, day: int):
+        return self._accepted_until(deployment_id, advisory_id, day)
+
+    def _apply_moment(self, timelines: dict, deployment_id: str, day: int, seq: int,
+                      running=None, advisory_id=None, cutoff=None) -> None:
+        """Apply one scan or advisory moment, in the same way as the stage-4 world."""
+        live = timelines.get(deployment_id)
+        if running is not None:
+            if live is None:
+                live = {"running": {}, "held": {}, "made": [], "via": {}}
+                timelines[deployment_id] = live
+            live["running"] = dict(running)
+            live["via"] = self.via_map(live["running"])
+            check = {a for key in running for a in self.advisories_by_pkg.get(key, ())}
+            check |= set(live["held"])
+        else:
+            if live is None:
+                return
+            check = {advisory_id}
+        for changed in sorted(check):
+            advisory = self.advisories[changed]
+            key = package_key(advisory["ecosystem"], advisory["package"])
+            version = live["running"].get(key)
+            covering = self._covering(changed, (day, seq), cutoff)
+            record = live["held"].get(changed)
+            parsed = None if covering is None else versions.parse_ranges(
+                advisory["ecosystem"], covering[0])
+            held = version is not None and covering is not None and versions.inside(
+                advisory["ecosystem"], version, parsed)
+            if not held:
+                if record is not None:
+                    record["closed_day"] = day
+                    del live["held"][changed]
+                continue
+            if record is None:
+                record = {"eid": len(live["made"]) + 1, "advisory_id": changed,
+                          "key": key, "opened_day": day, "closed_day": None,
+                          "changes": []}
+                live["held"][changed] = record
+                live["made"].append(record)
+            change = [day, version, list(live["via"].get(key, []))]
+            if record["changes"] and record["changes"][-1][0] == day:
+                record["changes"].pop()
+            if not record["changes"] or record["changes"][-1][1:] != change[1:]:
+                record["changes"].append(change)
+
+    def _replay_deployment(self, deployment_id: str, cutoff: int, upto=None):
+        """Rebuild one deployment from its imported base and an accepted event prefix."""
+        live = self.base_timelines.get(deployment_id) if self.legacy_floor is not None else None
+        live = copy.deepcopy(live)
+        self._normalize_timeline(live)
+        ran = {record["key"] for record in
+               (live.get("made", []) if live is not None else [])}
+        for event in self.scan_events:
+            if event["deployment_id"] == deployment_id:
+                ran.update(package_key(item["ecosystem"], item["package"])
+                           for item in event["packages"])
+        moments = []
+        for event in self.scan_events:
+            if event["deployment_id"] != deployment_id or event["seq"] <= 0 \
+                    or event["seq"] > cutoff or (upto is not None and event["day"] > upto):
+                continue
+            running = {package_key(item["ecosystem"], item["package"]): item["version"]
+                       for item in event["packages"]}
+            moments.append((event["day"], event["seq"], running, None))
+        advisory_ids = {advisory_id for key in ran
+                        for advisory_id in self.advisories_by_pkg.get(key, ())}
+        for event in self.advisory_events:
+            if event["advisory_id"] not in advisory_ids or event["seq"] <= 0 \
+                    or event["seq"] > cutoff or (upto is not None and event["day"] > upto):
+                continue
+            moments.append((event["day"], event["seq"], None, event["advisory_id"]))
+        holder = {deployment_id: live} if live is not None else {}
+        for day, seq, running, advisory_id in sorted(moments, key=lambda item: item[:2]):
+            self._apply_moment(holder, deployment_id, day, seq,
+                               running, advisory_id, cutoff)
+        return holder.get(deployment_id)
+
+    def _known_cutoff(self, known: int) -> int:
+        for event in self.request_events:
+            if event["day"] > known:
+                return event["seq"] - 1
+        return self.sequence
+
+    def _timelines_at(self, day: int, cutoff=None):
+        if cutoff is None or cutoff == self.sequence:
+            return self.timelines
+        if self.legacy_floor is not None and day < self.legacy_floor:
+            return self.base_timelines
+        return {deployment_id: live for deployment_id in self.deployments
+                if (live := self._replay_deployment(deployment_id, cutoff, day)) is not None}
+
+    def _sync_deployment(self, deployment_id: str, persist=True) -> None:
+        """Synchronize the legacy current-exposure index and deployment row from a timeline."""
+        live = self.timelines.get(deployment_id)
+        dep = self.deployments[deployment_id]
+        old_running = dep["running"] or {}
+        for key in old_running:
+            holders = self.running_by_pkg.get(key)
+            if holders is not None:
+                holders.discard(deployment_id)
+        dep["running"] = dict(live["running"]) if live is not None else None
+        scans = [event["day"] for event in self.scan_events
+                 if event["deployment_id"] == deployment_id]
+        dep["last_scan_day"] = max(scans) if scans else None
+        for key in dep["running"] or {}:
+            self.running_by_pkg.setdefault(key, set()).add(deployment_id)
+        for key in [key for key in self.exposures if key[0] == deployment_id]:
+            del self.exposures[key]
+        self.exposure_history = [record for record in self.exposure_history
+                                 if record["deployment_id"] != deployment_id]
+        if live is not None:
+            for record in live["made"]:
+                last = record["changes"][-1]
+                advisory_id = record["advisory_id"]
+                ecosystem, package = split_key(record["key"])
+                converted = {"deployment_id": deployment_id, "advisory_id": advisory_id,
+                             "ecosystem": ecosystem, "package": package,
+                             "version": last[1], "opened_day": record["opened_day"],
+                             "fix_by": record["opened_day"] + fix_days(
+                                 self._severity_on(advisory_id, self.max_day))}
+                if record["closed_day"] is not None:
+                    converted["closed_day"] = record["closed_day"]
+                    self.exposure_history.append(converted)
+                else:
+                    self.exposures[(deployment_id, advisory_id)] = converted
+        if persist:
+            self._journal("dep_put", deployment_id, dep)
+            self._journal("timeline_put", deployment_id, live)
+
+    def exposure_rows(self, day: int, known=None) -> list:
+        """Every open exposure at end of `day`, optionally in a `known` history prefix."""
+        cutoff = self._known_cutoff(known) if known is not None else None
+        timelines = self._timelines_at(day, cutoff)
+        rows = []
+        for deployment_id in sorted(self.deployments):
+            live = timelines.get(deployment_id)
+            if live is None:
+                continue
+            for record in live["made"]:
+                if record["opened_day"] > day or \
+                        (record["closed_day"] is not None and record["closed_day"] <= day):
+                    continue
+                changes = [change for change in record["changes"] if change[0] <= day]
+                if not changes:
+                    continue
+                _, version, via = changes[-1]
+                advisory_id = record["advisory_id"]
+                ecosystem, package = split_key(record["key"])
+                severity = self._severity_on(advisory_id, day, cutoff)
+                due = record["opened_day"] + fix_days(severity)
+                until = self._accepted_until(deployment_id, advisory_id, day, cutoff)
+                exploited_day = self._exploited_on(advisory_id, cutoff)
+                rows.append({"deployment_id": deployment_id, "advisory_id": advisory_id,
+                             "ecosystem": ecosystem, "package": package,
+                             "version": version, "via": list(via),
+                             "opened_day": record["opened_day"], "fix_by": due,
+                             "exploited": exploited_day is not None and exploited_day <= day,
+                             "overdue": day > due and until is None,
+                             "accepted_until": until})
+        return sorted(rows, key=lambda row: (row["deployment_id"], row["advisory_id"]))
+
+    def deployment_state_at(self, day: int) -> dict:
+        baseline = None
+        for candidate in self.baselines:
+            if candidate["day"] <= day:
+                baseline = candidate
+            else:
+                break
+        if baseline is None:
+            raise ApiError(422, "validation_failed", "as_of is older than the imported state")
+        views = {deployment_id: {"criticality": record["criticality"],
+                                 "windows": list(record["windows"]),
+                                 "running": dict(record["running"])
+                                 if record["running"] is not None else None,
+                                 "last_scan_day": record["last_scan_day"]}
+                 for deployment_id, record in baseline["deployments"].items()}
+        seq = baseline["seq"]
+        scans = sorted(self.scan_events[seq["scan"]:],
+                       key=lambda event: (event["day"], event.get("seq", 0)))
+        for event in scans:
+            if event["day"] > day:
+                continue
+            view = views[event["deployment_id"]]
+            view["running"] = {package_key(item["ecosystem"], item["package"]): item["version"]
+                               for item in event["packages"]}
+            view["last_scan_day"] = event["day"]
+        changes = sorted(self.change_events[seq["change"]:],
+                         key=lambda event: (event["day"], event.get("seq", 0)))
+        for event in changes:
+            if event["day"] > day:
+                continue
+            view = views[event["deployment_id"]]
+            if "criticality" in event:
+                view["criticality"] = event["criticality"]
+            if "windows" in event:
+                view["windows"] = list(event["windows"])
+        return views
+
     # ---- mutating operations ---------------------------------------------------------------
 
     def op_release(self, data: dict):
@@ -597,85 +901,126 @@ class Model:
                     "package": data["package"], "ranges": data["ranges"],
                     "ranges_parsed": data["ranges_parsed"], "severity": data["severity"],
                     "likelihood": data["likelihood"], "published_day": data["day"],
-                    "exploited_day": None}
+                    "exploited_day": None, "amended_day": None, "withdrawn_day": None}
         self.advisories[advisory_id] = advisory
-        self.advisories_by_pkg.setdefault(package_key(data["ecosystem"], data["package"]),
-                                          []).append(advisory_id)
-        self._journal("adv_put", advisory_id, advisory)
-        # A deployment running the package at a version inside a range is exposed from now.
         key = package_key(data["ecosystem"], data["package"])
-        for deployment_id in sorted(self.running_by_pkg.get(key, ())):
-            dep = self.deployments[deployment_id]
-            version = (dep["running"] or {}).get(key)
-            if version is not None and versions.inside(data["ecosystem"], version,
-                                                       advisory["ranges_parsed"]):
-                if (deployment_id, advisory_id) not in self.exposures:
-                    self._open_exposure(deployment_id, advisory, data["package"], version,
-                                        data["day"])
+        self.advisories_by_pkg.setdefault(key, []).append(advisory_id)
+        self._journal("adv_put", advisory_id, advisory)
+        event = {"advisory_id": advisory_id, "kind": "publish", "day": data["day"],
+                 "seq": self.sequence + 1, "ranges": data["ranges"],
+                 "severity": data["severity"]}
+        self.advisory_events.append(event)
+        self._journal("advisory_event", event)
+        for deployment_id, live in self.timelines.items():
+            if key in live["running"]:
+                self._apply_moment(self.timelines, deployment_id, data["day"], event["seq"],
+                                   advisory_id=advisory_id)
         self._accept(data["day"])
+        for deployment_id in list(self.timelines):
+            if key in self.timelines[deployment_id]["running"]:
+                self._sync_deployment(deployment_id)
         return 201, {"advisory": self.advisory_row(advisory)}
+
+    def op_amendment(self, advisory_id: str, data: dict):
+        self._stale(data["day"])
+        advisory = self.advisories[advisory_id]
+        if advisory.get("withdrawn_day") is not None:
+            raise ApiError(409, "withdrawn", f"advisory {advisory_id} is withdrawn")
+        if "ranges" in data:
+            advisory["ranges"] = data["ranges"]
+            advisory["ranges_parsed"] = data["ranges_parsed"]
+        if "severity" in data:
+            advisory["severity"] = data["severity"]
+        advisory["amended_day"] = data["day"]
+        self._journal("adv_put", advisory_id, advisory)
+        event = {"advisory_id": advisory_id, "kind": "amend", "day": data["day"],
+                 "seq": self.sequence + 1, "ranges": advisory["ranges"],
+                 "severity": advisory["severity"]}
+        self.advisory_events.append(event)
+        self._journal("advisory_event", event)
+        key = package_key(advisory["ecosystem"], advisory["package"])
+        affected = [deployment_id for deployment_id, live in self.timelines.items()
+                    if key in live["running"]]
+        for deployment_id in affected:
+            self._apply_moment(self.timelines, deployment_id, data["day"], event["seq"],
+                               advisory_id=advisory_id)
+        self._accept(data["day"])
+        for deployment_id in affected:
+            self._sync_deployment(deployment_id)
+        return 200, {"advisory": self.advisory_row(advisory)}
+
+    def op_withdrawal(self, advisory_id: str, data: dict):
+        self._stale(data["day"])
+        advisory = self.advisories[advisory_id]
+        if advisory.get("withdrawn_day") is not None:
+            raise ApiError(409, "withdrawn", f"advisory {advisory_id} is withdrawn")
+        advisory["withdrawn_day"] = data["day"]
+        self._journal("adv_put", advisory_id, advisory)
+        event = {"advisory_id": advisory_id, "kind": "withdraw", "day": data["day"],
+                 "seq": self.sequence + 1}
+        self.advisory_events.append(event)
+        self._journal("advisory_event", event)
+        key = package_key(advisory["ecosystem"], advisory["package"])
+        affected = [deployment_id for deployment_id, live in self.timelines.items()
+                    if key in live["running"]]
+        for deployment_id in affected:
+            self._apply_moment(self.timelines, deployment_id, data["day"], event["seq"],
+                               advisory_id=advisory_id)
+        self._accept(data["day"])
+        for deployment_id in affected:
+            self._sync_deployment(deployment_id)
+        return 200, {"advisory": self.advisory_row(advisory)}
 
     def op_exploited(self, advisory_id: str, data: dict):
         self._stale(data["day"])
         advisory = self.advisories[advisory_id]
+        if advisory.get("withdrawn_day") is not None:
+            raise ApiError(409, "withdrawn", f"advisory {advisory_id} is withdrawn")
         if advisory["exploited_day"] is not None:
             raise ApiError(409, "already_exploited",
                            f"advisory {advisory_id} is already flagged exploited")
-        advisory["exploited_day"] = data["day"]
+        exploited_day = data.get("since", data["day"])
+        if exploited_day < advisory["published_day"]:
+            raise ApiError(409, "before_publication",
+                           "exploitation cannot precede the advisory's publication")
+        advisory["exploited_day"] = exploited_day
         self._journal("adv_put", advisory_id, advisory)
+        event = {"advisory_id": advisory_id, "day": data["day"],
+                 "seq": self.sequence + 1, "exploited_day": exploited_day}
+        self.exploit_events.append(event)
+        self._journal("exploit_event", event)
         self._accept(data["day"])
         return 200, {"advisory": self.advisory_row(advisory)}
 
     def op_scan(self, deployment_id: str, data: dict):
-        self._stale(data["day"])
-        dep = self.deployments[deployment_id]
         day = data["day"]
+        if day < self.max_day - 14 or \
+                (self.legacy_floor is not None and day < self.legacy_floor):
+            raise ApiError(409, "stale_time",
+                           f"scan day {day} is older than the late-scan boundary")
         for item in data["packages"]:
             key = package_key(item["ecosystem"], item["package"])
             if order(item["ecosystem"], item["version"]) not in self.releases.get(key, {}):
                 raise ApiError(409, "unknown_release",
                                f"{key} {item['version']} has not been released")
+        event = {"deployment_id": deployment_id, "day": day,
+                 "seq": self.sequence + 1, "packages": data["packages"]}
+        self.scan_events.append(event)
+        self._journal("scan_event", event)
         new_running = {package_key(item["ecosystem"], item["package"]): item["version"]
                        for item in data["packages"]}
-        old_running = dep["running"] or {}
-        # Exposures follow what runs: open, close or update (stage-1 §1 rule 2, §9).
-        for key in set(old_running) | set(new_running):
-            ecosystem, package = split_key(key)
-            for advisory_id in self.advisories_by_pkg.get(key, ()):
-                advisory = self.advisories[advisory_id]
-                exposure_key = (deployment_id, advisory_id)
-                old_version = old_running.get(key)
-                new_version = new_running.get(key)
-                held_old = old_version is not None and versions.inside(
-                    ecosystem, old_version, advisory["ranges_parsed"])
-                held_new = new_version is not None and versions.inside(
-                    ecosystem, new_version, advisory["ranges_parsed"])
-                if held_new and not held_old:
-                    self._open_exposure(deployment_id, advisory, package, new_version, day)
-                elif held_old and not held_new:
-                    self._close_exposure(exposure_key, day)
-                elif held_old and held_new:
-                    record = self.exposures[exposure_key]
-                    record["version"] = new_version
-                    self._journal("exp_put", deployment_id, advisory_id, record)
-                    self._exposure_event({"day": day, "kind": "update",
-                                          "deployment_id": deployment_id,
-                                          "advisory_id": advisory_id,
-                                          "version": new_version})
-        dep["running"] = new_running
-        dep["last_scan_day"] = day
-        for key in old_running:
-            holders = self.running_by_pkg.get(key)
-            if holders is not None:
-                holders.discard(deployment_id)
-        for key in new_running:
-            self.running_by_pkg.setdefault(key, set()).add(deployment_id)
-        self._journal("dep_put", deployment_id, dep)
-        self.scan_events.append({"deployment_id": deployment_id, "day": day,
-                                 "packages": data["packages"]})
-        self._journal("scan_event", deployment_id, day, data["packages"])
+        if day < self.max_day:
+            # A late scan rewrites only its deployment, from the imported base if any.
+            self.timelines[deployment_id] = self._replay_deployment(
+                deployment_id, self.sequence + 1)
+            if self.timelines[deployment_id] is None:
+                del self.timelines[deployment_id]
+        else:
+            self._apply_moment(self.timelines, deployment_id, day, event["seq"],
+                               running=new_running)
         self._accept(day)
-        return 200, {"deployment": self.deployment_row(dep)}
+        self._sync_deployment(deployment_id)
+        return 200, {"deployment": self.deployment_row(self.deployments[deployment_id])}
 
     def op_change(self, deployment_id: str, data: dict):
         self._stale(data["day"])
@@ -685,7 +1030,7 @@ class Model:
             dep["criticality"] = data["criticality"]
         if "windows" in data:
             dep["windows"] = list(data["windows"])
-        event = {"deployment_id": deployment_id, "day": day}
+        event = {"deployment_id": deployment_id, "day": day, "seq": self.sequence + 1}
         if "criticality" in data:
             event["criticality"] = data["criticality"]
         if "windows" in data:
@@ -721,7 +1066,8 @@ class Model:
         if team_id is not None:
             self.teams[team_id] = token
             self._journal("team_put", team_id, token)
-        event = {"caller": caller, "old_token": old_token, "new_token": token, "day": day}
+        event = {"caller": caller, "old_token": old_token, "new_token": token, "day": day,
+                 "seq": self.sequence + 1}
         self.token_events.append(event)
         self._journal("token_event", event)
         self._accept(day)
@@ -759,6 +1105,27 @@ class Model:
         self._journal("freeze_put", deployment_id, record)
         self._accept(data["day"])
         return 201, {"freeze": record}
+
+    def op_acceptance(self, caller: str, data: dict):
+        self._stale(data["day"])
+        deployment_id = data["deployment_id"]
+        dep = self.deployments.get(deployment_id)
+        if dep is None or (caller.startswith(TEAM_PREFIX) and
+                           dep["team_id"] != caller[len(TEAM_PREFIX):]):
+            raise ApiError(404, "not_found", f"unknown deployment {deployment_id}")
+        advisory_id = data["advisory_id"]
+        if (deployment_id, advisory_id) not in self.exposures:
+            raise ApiError(409, "not_exposed",
+                           "the deployment has no open exposure to this advisory")
+        record = {"deployment_id": deployment_id, "advisory_id": advisory_id,
+                  "from": data["day"], "until": data["until"],
+                  "seq": self.sequence + 1}
+        self.acceptances.append(record)
+        self._journal("acceptance_put", record)
+        self._accept(data["day"])
+        answer = {key: record[key] for key in
+                  ("deployment_id", "advisory_id", "from", "until")}
+        return 201, {"acceptance": answer}
 
     def _closers(self, advisory: dict, running: str):
         """Released, not-yanked versions newer than `running` that close the advisory,
@@ -881,6 +1248,8 @@ class Model:
         for key, record in self.exposures.items():
             deployment_id, advisory_id = key
             dep = self.deployments[deployment_id]
+            if self._accepted_until(deployment_id, advisory_id, day) is not None:
+                continue
             if day % 7 not in dep["windows"] or self._frozen(deployment_id, day):
                 continue
             advisory = self.advisories[advisory_id]
@@ -1067,14 +1436,12 @@ class Model:
         return deployments, exposures
 
     def list_exposures(self, caller: str, deployment_id=None, ecosystem=None,
-                       limit: int = 100, after=None, as_of=None):
+                       limit: int = 100, after=None, as_of=None, known=None):
         team_id = caller[len(TEAM_PREFIX):] if caller.startswith(TEAM_PREFIX) else None
-        if as_of is None:
-            views, exposures = None, self.exposures
-        else:
-            views, exposures = self.state_at(as_of)
+        day = self.max_day if as_of is None else as_of
         rows = []
-        for key, record in exposures.items():
+        for record in self.exposure_rows(day, known):
+            key = (record["deployment_id"], record["advisory_id"])
             dep = self.deployments[key[0]]
             if team_id is not None and dep["team_id"] != team_id:
                 continue
@@ -1084,48 +1451,32 @@ class Model:
                 continue
             if after is not None and key <= after:
                 continue
-            rows.append(key)
-        rows.sort()
-        page = rows[:limit]
-        via_cache: dict = {}
-        listed = []
-        for key in page:
-            record = exposures[key]
-            deployment_id_of = key[0]
-            if deployment_id_of not in via_cache:
-                running = (self.deployments[deployment_id_of]["running"] or {}) \
-                    if views is None else (views[deployment_id_of]["running"] or {})
-                via_cache[deployment_id_of] = self.via_map(running)
-            via = via_cache[deployment_id_of].get(
-                package_key(record["ecosystem"], record["package"]), [])
-            listed.append(self.exposure_row(record, via=via) if views is None
-                          else self.past_exposure_row(record, as_of, via))
-        return {"exposures": listed, "has_more": len(rows) > limit}
+            rows.append(record)
+        return {"exposures": rows[:limit], "has_more": len(rows) > limit}
 
-    def get_summary(self, as_of=None) -> dict:
-        if as_of is None:
-            day, views, exposures = self.max_day, self.deployments, self.exposures
-        else:
-            views, exposures = self.state_at(as_of)
-            day = as_of
-        open_count = overdue = exploited_open = risk = 0
-        for record in exposures.values():
+    def get_summary(self, as_of=None, known=None) -> dict:
+        day = self.max_day if as_of is None else as_of
+        cutoff = self._known_cutoff(known) if known is not None else None
+        exposures = self.exposure_rows(day, known)
+        views = self.deployments if as_of is None else self.deployment_state_at(day)
+        overdue = exploited_open = risk = 0
+        for record in exposures:
             dep = views[record["deployment_id"]]
-            advisory = self.advisories[record["advisory_id"]]
-            open_count += 1
-            exploited = advisory["exploited_day"] is not None \
-                and advisory["exploited_day"] <= day
-            if day > record["fix_by"]:
+            advisory_id = record["advisory_id"]
+            if record["overdue"]:
                 overdue += 1
-            if exploited:
+            if record["exploited"]:
                 exploited_open += 1
-            risk += weight(dep["criticality"], advisory["severity"], advisory["exploited_day"],
-                           day, record["fix_by"])
-        return {"day": day, "open_exposures": open_count, "overdue": overdue,
+            if record["accepted_until"] is None:
+                severity = self._severity_on(advisory_id, day, cutoff)
+                exploited_day = self._exploited_on(advisory_id, cutoff)
+                risk += weight(dep["criticality"], severity, exploited_day,
+                               day, record["fix_by"])
+        return {"day": day, "open_exposures": len(exposures), "overdue": overdue,
                 "exploited_open": exploited_open, "risk": risk}
 
     def deployment_at(self, deployment_id: str, as_of: int) -> dict:
-        views, _ = self.state_at(as_of)
+        views = self.deployment_state_at(as_of)
         view = views[deployment_id]
         dep = self.deployments[deployment_id]
         running = view["running"] or {}
@@ -1168,14 +1519,16 @@ class Model:
             self._journal("dep_put", record["deployment_id"], record)
         self.max_day = 0
         self._journal("meta", "max_day", "0")
+        self._journal("meta", "sequence", "0")
+        self._journal("meta", "legacy_floor", "-1")
         self.as_of_floor = 0
         self._journal("meta", "as_of_floor", "0")
         self._baseline(0)
 
     def to_document(self) -> dict:
-        """The export document: everything an import needs to behave as this service would."""
+        """The stage-4 document: legacy state plus all acceptance-ordered history."""
         return {
-            "format": FORMAT3,
+            "format": FORMAT4,
             "max_day": self.max_day,
             "teams": [{"team_id": team_id, "token": token}
                       for team_id, token in sorted(self.teams.items())],
@@ -1218,10 +1571,56 @@ class Model:
                                "seq": dict(baseline["seq"])}
                               for baseline in self.baselines],
                 "exposure_events": [dict(event) for event in self.exposure_events]},
+            "stage4": {
+                "sequence": self.sequence,
+                "legacy_floor": -1 if self.legacy_floor is None else self.legacy_floor,
+                "request_events": copy.deepcopy(self.request_events),
+                "advisory_events": copy.deepcopy(self.advisory_events),
+                "exploit_events": copy.deepcopy(self.exploit_events),
+                "acceptances": copy.deepcopy(self.acceptances),
+                "timelines": copy.deepcopy(self.timelines),
+                "base_timelines": copy.deepcopy(self.base_timelines),
+            },
         }
 
     def apply_document(self, doc: dict) -> None:
-        """Restore state from a validated document: stage-2 directly, stage-1 converted."""
+        if doc.get("format") == FORMAT4:
+            self._apply_legacy_document(doc)
+            extra = doc["stage4"]
+            self.sequence = extra["sequence"]
+            self.legacy_floor = None if extra["legacy_floor"] < 0 else extra["legacy_floor"]
+            self.request_events = copy.deepcopy(extra["request_events"])
+            self.advisory_events = copy.deepcopy(extra["advisory_events"])
+            self.exploit_events = copy.deepcopy(extra["exploit_events"])
+            self.acceptances = copy.deepcopy(extra["acceptances"])
+            self.timelines = copy.deepcopy(extra["timelines"])
+            self.base_timelines = copy.deepcopy(extra["base_timelines"])
+            for live in self.timelines.values():
+                self._normalize_timeline(live)
+            for live in self.base_timelines.values():
+                self._normalize_timeline(live)
+            self._journal("meta", "sequence", str(self.sequence))
+            self._journal("meta", "legacy_floor", str(extra["legacy_floor"]))
+            for event in self.request_events:
+                self._journal("request_event", event)
+            for event in self.advisory_events:
+                self._journal("advisory_event", event)
+            for event in self.exploit_events:
+                self._journal("exploit_event", event)
+            for record in self.acceptances:
+                self._journal("acceptance_put", record)
+            for deployment_id, live in self.base_timelines.items():
+                self._journal("base_timeline_put", deployment_id, live)
+            self.exposures.clear()
+            self.exposure_history.clear()
+            for deployment_id in self.deployments:
+                self._sync_deployment(deployment_id)
+            return
+        self._apply_legacy_document(doc)
+        self._initialize_legacy_history()
+
+    def _apply_legacy_document(self, doc: dict) -> None:
+        """Restore the stage 1–3 portion of a document."""
         if doc.get("format") == FORMAT1:
             doc = Model.convert_stage1(doc)
         self.clear()
@@ -1259,7 +1658,9 @@ class Model:
                       "ranges_parsed": versions.parse_ranges(ecosystem, advisory["ranges"]),
                       "severity": advisory["severity"], "likelihood": advisory["likelihood"],
                       "published_day": advisory["published_day"],
-                      "exploited_day": advisory["exploited_day"]}
+                      "exploited_day": advisory["exploited_day"],
+                      "amended_day": advisory.get("amended_day"),
+                      "withdrawn_day": advisory.get("withdrawn_day")}
             self.advisories[record["advisory_id"]] = record
             self.advisories_by_pkg.setdefault(package_key(ecosystem, record["package"]),
                                               []).append(record["advisory_id"])
@@ -1299,7 +1700,7 @@ class Model:
             self._journal("freeze_put", record["deployment_id"], record)
         for event in doc["scan_events"]:
             self.scan_events.append(dict(event))
-            self._journal("scan_event", event["deployment_id"], event["day"], event["packages"])
+            self._journal("scan_event", event)
         for event in doc["change_events"]:
             self.change_events.append(dict(event))
             self._journal("change_event", event["deployment_id"], event["day"], event)
@@ -1330,6 +1731,99 @@ class Model:
                 self.exposure_events.append(dict(event))
                 self._journal("exp_event", event)
 
+    def _initialize_legacy_history(self) -> None:
+        """Upgrade an imported stage 1–3 state without inventing pre-import knowledge."""
+        for advisory in self.advisories.values():
+            advisory["amended_day"] = None
+            advisory["withdrawn_day"] = None
+            event = {"advisory_id": advisory["advisory_id"], "kind": "publish",
+                     "day": advisory["published_day"], "seq": 0,
+                     "ranges": advisory["ranges"], "severity": advisory["severity"]}
+            self.advisory_events.append(event)
+            self._journal("advisory_event", event)
+            if advisory["exploited_day"] is not None:
+                found = {"advisory_id": advisory["advisory_id"],
+                         "day": advisory["exploited_day"], "seq": 0,
+                         "exploited_day": advisory["exploited_day"]}
+                self.exploit_events.append(found)
+                self._journal("exploit_event", found)
+        for event in self.scan_events + self.change_events + self.token_events:
+            event["seq"] = 0
+        self.sequence = 0
+        self.legacy_floor = self.max_day
+        self.request_events = [{"day": self.max_day, "seq": 0}]
+        self._journal("meta", "sequence", "0")
+        self._journal("meta", "legacy_floor", str(self.legacy_floor))
+        self._journal("request_event", self.request_events[0])
+
+        old_open = copy.deepcopy(self.exposures)
+        old_closed = copy.deepcopy(self.exposure_history)
+        timelines = {}
+        for deployment_id, dep in self.deployments.items():
+            if dep["running"] is not None:
+                timelines[deployment_id] = {
+                    "running": dict(dep["running"]), "held": {}, "made": [],
+                    "via": self.via_map(dep["running"])}
+        via_cache = {}
+
+        def via_at(deployment_id, day, key):
+            marker = (deployment_id, day)
+            if marker not in via_cache:
+                view = self.deployment_state_at(day)[deployment_id]
+                via_cache[marker] = self.via_map(view["running"] or {})
+            return list(via_cache[marker].get(key, []))
+
+        def opened(deployment_id, advisory_id, day, version, opened_day=None):
+            live = timelines[deployment_id]
+            advisory = self.advisories[advisory_id]
+            key = package_key(advisory["ecosystem"], advisory["package"])
+            record = {"eid": len(live["made"]) + 1, "advisory_id": advisory_id,
+                      "key": key, "opened_day": day if opened_day is None else opened_day,
+                      "closed_day": None,
+                      "changes": [[day, version, via_at(deployment_id, day, key)]]}
+            live["made"].append(record)
+            live["held"][advisory_id] = record
+            return record
+
+        if self.exposure_events:
+            for event in self.exposure_events:
+                deployment_id, advisory_id = event["deployment_id"], event["advisory_id"]
+                live = timelines[deployment_id]
+                if event["kind"] == "open":
+                    opened(deployment_id, advisory_id, event["day"], event["version"])
+                elif event["kind"] == "update":
+                    record = live["held"][advisory_id]
+                    key = record["key"]
+                    change = [event["day"], event["version"],
+                              via_at(deployment_id, event["day"], key)]
+                    if record["changes"] and record["changes"][-1][0] == event["day"]:
+                        record["changes"].pop()
+                    record["changes"].append(change)
+                else:
+                    record = live["held"].pop(advisory_id)
+                    record["closed_day"] = event["day"]
+        else:
+            for record in old_closed.values() if isinstance(old_closed, dict) else old_closed:
+                deployment_id, advisory_id = record["deployment_id"], record["advisory_id"]
+                made = opened(deployment_id, advisory_id, record["opened_day"],
+                              record["version"])
+                made["closed_day"] = record["closed_day"]
+                timelines[deployment_id]["held"].pop(advisory_id, None)
+            for (deployment_id, advisory_id), record in old_open.items():
+                opened(deployment_id, advisory_id, self.max_day, record["version"],
+                       opened_day=record["opened_day"])
+
+        self.timelines = timelines
+        self.base_timelines = copy.deepcopy(timelines)
+        for live in self.base_timelines.values():
+            self._normalize_timeline(live)
+        for deployment_id, live in self.base_timelines.items():
+            self._journal("base_timeline_put", deployment_id, live)
+        self.exposures.clear()
+        self.exposure_history.clear()
+        for deployment_id in self.deployments:
+            self._sync_deployment(deployment_id)
+
     # ---- export documents: validation and the stage-1 takeover ----------------------------
 
     @staticmethod
@@ -1338,7 +1832,10 @@ class Model:
         where = "document"
         if not isinstance(doc, dict) or not isinstance(doc.get("format"), str):
             _bad(where, "not a document this service produced")
-        if doc["format"] == FORMAT3:
+        if doc["format"] == FORMAT4:
+            Model._validate_stage2_document(doc, stage3=True, stage4=True)
+            Model._validate_stage4_history(doc)
+        elif doc["format"] == FORMAT3:
             Model._validate_stage2_document(doc, stage3=True)
         elif doc["format"] == FORMAT2:
             Model._validate_stage2_document(doc)
@@ -1505,15 +2002,18 @@ class Model:
             ido_keys.add(key)
 
     @staticmethod
-    def _check_events(doc, where, deployment_ids):
+    def _check_events(doc, where, deployment_ids, stage4=False):
         for name in ("scan_events", "change_events", "token_events"):
             events = doc[name]
             if not isinstance(events, list):
                 _bad(where, f"{name} must be a list")
         for event in doc["scan_events"]:
             spot = f"{where}.scan_events"
-            require_object(event, {"deployment_id", "day", "packages"},
-                           {"deployment_id", "day", "packages"}, spot)
+            allowed = {"deployment_id", "day", "packages", "seq"} if stage4 else \
+                {"deployment_id", "day", "packages"}
+            require_object(event, allowed, {"deployment_id", "day", "packages"}, spot)
+            if stage4 and (not is_int(event["seq"]) or event["seq"] < 0):
+                _bad(spot, "seq must be an integer 0 or more")
             event["deployment_id"] = want_id(event, "deployment_id", spot)
             if event["deployment_id"] not in deployment_ids:
                 _bad(spot, "scan names an unknown deployment")
@@ -1523,8 +2023,11 @@ class Model:
                 _bad(spot, "packages must be a list")
         for event in doc["change_events"]:
             spot = f"{where}.change_events"
-            require_object(event, {"deployment_id", "day", "criticality", "windows"},
-                           {"deployment_id", "day"}, spot)
+            allowed = {"deployment_id", "day", "criticality", "windows", "seq"} if stage4 else \
+                {"deployment_id", "day", "criticality", "windows"}
+            require_object(event, allowed, {"deployment_id", "day"}, spot)
+            if stage4 and (not is_int(event["seq"]) or event["seq"] < 0):
+                _bad(spot, "seq must be an integer 0 or more")
             event["deployment_id"] = want_id(event, "deployment_id", spot)
             if event["deployment_id"] not in deployment_ids:
                 _bad(spot, "change names an unknown deployment")
@@ -1532,8 +2035,11 @@ class Model:
                 _bad(spot, "day must be an integer 0 or more")
         for event in doc["token_events"]:
             spot = f"{where}.token_events"
-            require_object(event, {"caller", "old_token", "new_token", "day"},
-                           {"caller", "new_token", "day"}, spot)
+            allowed = {"caller", "old_token", "new_token", "day", "seq"} if stage4 else \
+                {"caller", "old_token", "new_token", "day"}
+            require_object(event, allowed, {"caller", "new_token", "day"}, spot)
+            if stage4 and (not is_int(event["seq"]) or event["seq"] < 0):
+                _bad(spot, "seq must be an integer 0 or more")
             callers = {"feed", "scanner", "ops"} | {
                 f"team:{t['team_id']}" for t in doc["teams"]}
             if event["caller"] not in callers:
@@ -1637,7 +2143,7 @@ class Model:
     # ---- stage-2 document -------------------------------------------------------------------
 
     @staticmethod
-    def _validate_stage2_document(doc, stage3: bool = False) -> None:
+    def _validate_stage2_document(doc, stage3: bool = False, stage4: bool = False) -> None:
         where = "document"
         names = {"format", "max_day", "teams", "deployments", "tokens", "all_tokens",
                  "releases", "advisories", "exposures", "exposure_history", "plans",
@@ -1645,6 +2151,8 @@ class Model:
                  "token_events"}
         if stage3:
             names.add("history")
+        if stage4:
+            names.add("stage4")
         team_ids, deployment_ids, tokens = Model._check_base(doc, where, names)
         Model._check_tokens_consistency(doc, where, team_ids, tokens)
         release_fields = {"ecosystem", "package", "version", "day"}
