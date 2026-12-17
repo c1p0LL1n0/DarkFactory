@@ -1,0 +1,12 @@
+{
+  "room_id": "c86d6b74-7f8b-40f3-a102-02263fa714d2",
+  "name": "Dark Factory v2",
+  "members": [
+    {"handle": "42viri", "role": "owner", "id": "0c8fc353-d784-4beb-a780-616690a1bdf5"},
+    {"handle": "42viri/planner", "role": "planner", "id": "d59b71ce-8ca2-4fce-a217-f68281413cda"},
+    {"handle": "42viri/coder", "role": "coder", "id": "2feb497a-19fb-467a-80b4-e15e1d731b26"},
+    {"handle": "42viri/reviewer", "role": "reviewer", "id": "d23664d6-be67-4b30-a995-540e570a61f9"},
+    {"handle": "42viri/watcher", "role": "watcher", "id": "4fb7a907-e563-4790-9414-0e40b082fe06"}
+  ],
+  "note": "Exported metadata snapshot; canonical room.json should be downloaded from Band console for submission."
+}
